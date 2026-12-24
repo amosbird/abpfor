@@ -280,6 +280,7 @@ namespace bitops
 const Pack32Fn* g_active_pack32_table = pack32_table_scalar;
 const Unpack32Fn* g_active_unpack32_table = unpack32_table_scalar;
 const UnpackDeltaFn* g_active_unpack32_delta_table = unpack32_delta_table_scalar;
+const UnpackDelta64Fn* g_active_unpack_delta64_table = unpack_delta64_table_scalar;
 } // namespace bitops
 
 const BackendVTable* g_active_vtable = &kInitVTable;
@@ -293,6 +294,7 @@ const BackendVTable& resolveActiveVTable() noexcept
         __atomic_store_n(&bitops::g_active_pack32_table, isa::avx2::kPack32Table, __ATOMIC_RELAXED);
         __atomic_store_n(&bitops::g_active_unpack32_table, isa::avx2::kUnpack32Table, __ATOMIC_RELAXED);
         __atomic_store_n(&bitops::g_active_unpack32_delta_table, isa::avx2::kUnpack32DeltaTable, __ATOMIC_RELAXED);
+        __atomic_store_n(&bitops::g_active_unpack_delta64_table, isa::avx2::kUnpackDelta64Table, __ATOMIC_RELAXED);
     }
 #endif
     __atomic_store_n(&g_active_vtable, &best, __ATOMIC_RELAXED);

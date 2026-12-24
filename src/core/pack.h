@@ -27,19 +27,22 @@ using Unpack32Fn = const unsigned char* (*)(const unsigned char*, unsigned, uint
 using UnpackDeltaFn = const unsigned char* (*)(const unsigned char*, unsigned, uint32_t*, uint32_t);
 using Pack64Fn = unsigned char* (*)(const uint64_t*, unsigned, unsigned char*);
 using Unpack64Fn = const unsigned char* (*)(const unsigned char*, unsigned, uint64_t*);
+using UnpackDelta64Fn = const unsigned char* (*)(const unsigned char*, unsigned, uint64_t*, uint64_t);
 
-// Baseline scalar 32-bit tables (always safe on every CPU of the target arch).
+// Baseline scalar bitpack tables (always safe on every CPU of the target arch).
 extern const Pack32Fn pack32_table_scalar[33];
 extern const Unpack32Fn unpack32_table_scalar[33];
 extern const UnpackDeltaFn unpack32_delta_table_scalar[33];
+extern const UnpackDelta64Fn unpack_delta64_table_scalar[65];
 
-// Runtime-selected 32-bit tables (accessed via __atomic_load_n / __atomic_store_n
+// Runtime-selected tables (accessed via __atomic_load_n / __atomic_store_n
 // so ISA TUs never instantiate std::atomic COMDAT weak symbols).
 extern const Pack32Fn* g_active_pack32_table;
 extern const Unpack32Fn* g_active_unpack32_table;
 extern const UnpackDeltaFn* g_active_unpack32_delta_table;
+extern const UnpackDelta64Fn* g_active_unpack_delta64_table;
 
-// 64-bit tables.
+// 64-bit plain pack/unpack tables.
 extern const Pack64Fn pack64_table[65];
 extern const Unpack64Fn unpack64_table[65];
 
@@ -88,7 +91,16 @@ static inline const unsigned char* unpack64(const unsigned char* in, unsigned n,
     return unpack64_table[b](in, n, out);
 }
 
-const unsigned char* unpack_delta64(const unsigned char* in, unsigned n, uint64_t* out, unsigned b, uint64_t start);
+static inline const unsigned char* unpack_delta64(const unsigned char* in, unsigned n, uint64_t* out, unsigned b,
+                                                  uint64_t start)
+{
+    if (b == 0u) [[unlikely]]
+    {
+        for (unsigned i = 0; i < n; ++i) out[i] = start + i + 1u;
+        return in;
+    }
+    return __atomic_load_n(&g_active_unpack_delta64_table, __ATOMIC_RELAXED)[b](in, n, out, start);
+}
 
 } // namespace abpfor::detail::bitops
 

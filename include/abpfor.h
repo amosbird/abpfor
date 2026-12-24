@@ -26,16 +26,11 @@
 //     the block header's 6-bit width field is used to index a 33-entry dispatch
 //     table with no bounds check, so a hostile header jumps through a wild
 //     pointer. Validate or authenticate your input before decoding it.
-//   * `out` must be large enough — size it with `maxCompressedSize`, not with a
-//     length a previous encode returned. Encode may touch bytes past the length
-//     it reports (a highly compressible block can report 4 bytes after writing a
-//     few beyond that); decode writes exactly n elements. No size is checked.
-//   * Decode input must have at least 3 readable bytes after the compressed
-//     data. Bit unpacking loads whole 64-bit words and lets the final load run
-//     past the packed bits rather than assembling that word byte by byte; the
-//     values are discarded, but the bytes are read. Buffers sized to exactly
-//     the compressed length may fault on the last block. The bound is pinned
-//     by test_unpack_read_bounds in tests/test_pack.cpp.
+//   * `out` must be large enough — size it with `maxCompressedSize` before
+//     calling encode; decode writes exactly n elements. No size is checked.
+//   * Decode reads strictly within the compressed input bytes (zero trailing
+//     read padding required; pinned by guard-page tests in `test_pack` and
+//     `test_bugs_regression`).
 //   * Tail functions require 1 <= n < block size; `n == 0` is UB.
 //   * Delta block functions take `start` by value and do not return the updated
 //     carry. Chaining them across a multi-block stream silently decodes wrong
@@ -65,9 +60,6 @@
 #include <cstdint>
 
 namespace abpfor {
-
-/// Minimum readable trailing padding bytes required after compressed input for decode.
-inline constexpr size_t kUnpackSlack = 3;
 
 /// Name of the ISA backend selected at runtime ("avx2", "sse42", "neon", or "scalar").
 [[nodiscard]] const char* activeBackendName() noexcept;

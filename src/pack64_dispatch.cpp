@@ -35,8 +35,6 @@ ABPFOR_DECL_64(57) ABPFOR_DECL_64(58) ABPFOR_DECL_64(59) ABPFOR_DECL_64(60)
 ABPFOR_DECL_64(61) ABPFOR_DECL_64(62) ABPFOR_DECL_64(63) ABPFOR_DECL_64(64)
 #undef ABPFOR_DECL_64
 
-using UnpackDelta64Fn = const unsigned char* (*)(const unsigned char*, unsigned, uint64_t*, uint64_t);
-
 const Pack64Fn pack64_table[65] = {
     nullptr,        &pack64_b<1>,  &pack64_b<2>,  &pack64_b<3>,  &pack64_b<4>,  &pack64_b<5>,  &pack64_b<6>,
     &pack64_b<7>,   &pack64_b<8>,  &pack64_b<9>,  &pack64_b<10>, &pack64_b<11>, &pack64_b<12>, &pack64_b<13>,
@@ -64,7 +62,7 @@ const Unpack64Fn unpack64_table[65] = {
     &unpack64_b<60>, &unpack64_b<61>, &unpack64_b<62>, &unpack64_b<63>, &unpack64_b<64>,
 };
 
-static const UnpackDelta64Fn unpack_delta64_table[65] = {
+const UnpackDelta64Fn unpack_delta64_table_scalar[65] = {
     nullptr,
     &unpack_delta64_b<1>,  &unpack_delta64_b<2>,  &unpack_delta64_b<3>,  &unpack_delta64_b<4>,
     &unpack_delta64_b<5>,  &unpack_delta64_b<6>,  &unpack_delta64_b<7>,  &unpack_delta64_b<8>,
@@ -83,15 +81,5 @@ static const UnpackDelta64Fn unpack_delta64_table[65] = {
     &unpack_delta64_b<57>, &unpack_delta64_b<58>, &unpack_delta64_b<59>, &unpack_delta64_b<60>,
     &unpack_delta64_b<61>, &unpack_delta64_b<62>, &unpack_delta64_b<63>, &unpack_delta64_b<64>,
 };
-
-const unsigned char* unpack_delta64(const unsigned char* in, unsigned n, uint64_t* out, unsigned b, uint64_t start)
-{
-    if (b == 0u) [[unlikely]]
-    {
-        for (unsigned i = 0; i < n; ++i) out[i] = start + i + 1u;
-        return in;
-    }
-    return unpack_delta64_table[b](in, n, out, start);
-}
 
 } // namespace abpfor::detail::bitops

@@ -293,11 +293,13 @@ static ABPFOR_INLINE void unpack64_emit(const uint64_t* __restrict w, uint64_t* 
     (unpack64_emit_one<B, Base, I>(w, out), ...);
 }
 
-// Strategy 2: Byte-aligned load for 33 <= B <= 63
-// Each element is loaded from its byte-aligned position: loadU64(in + bitpos/8) >> (bitpos%8).
-// Note: when `bit_off_ + B > 64`, `bit_off_ <= 7` and `B <= 63`, so `bit_off_ + B - 64 <= 6` bits —
-// the upper spill ALWAYS fits in the single byte `in[byte_off_ + 8u]` (faster AND zero over-read!).
-// For `lo`, use `load_partial` at compile time only when `byte_off_ + 8u > total_bytes + kUnpackSlack`.
+// Strategy 2: Byte-aligned load for 33 <= B <= 63 (strictly zero trailing slack).
+//   - If `bit_off_ + B > 64`: MSB is at bit >= 8*byte_off + 64, so total_bytes_ >= byte_off_ + 9
+//     and the upper spill (<= 6 bits) always fits in the single in-bounds byte `in[byte_off_ + 8u]`.
+//   - Else if `byte_off_ + 8 <= total_bytes_`: direct 64-bit load at `in + byte_off_`.
+//   - Else if `total_bytes_ >= 8`: end-anchored 64-bit load on `[total_bytes_ - 8, total_bytes_)`,
+//     single movq + shrq + andq with zero over-read!
+//   - Else (only K == 1 with 33 <= B <= 56): exact `load_partial`.
 #define ABPFOR_UNPACK64_ELEM(IDX)                                                                                      \
     do                                                                                                                 \
     {                                                                                                                  \
@@ -308,25 +310,29 @@ static ABPFOR_INLINE void unpack64_emit(const uint64_t* __restrict w, uint64_t* 
             constexpr unsigned byte_off_ = bitpos_ / 8u;                                                               \
             constexpr unsigned bit_off_ = bitpos_ % 8u;                                                                \
             constexpr unsigned out_idx_ = Base + (IDX);                                                                \
-            uint64_t lo_;                                                                                              \
-            if constexpr (byte_off_ + 8u <= total_bytes_ + kUnpackSlack)                                               \
+            uint64_t v_;                                                                                               \
+            if constexpr (bit_off_ + B > 64u)                                                                          \
             {                                                                                                          \
-                lo_ = loadU64Fast(in + byte_off_);                                                                     \
+                static_assert(byte_off_ + 9u <= total_bytes_);                                                         \
+                uint64_t lo_ = loadU64Fast(in + byte_off_);                                                            \
+                uint64_t hi_ = static_cast<uint64_t>(in[byte_off_ + 8u]);                                              \
+                v_ = (lo_ >> bit_off_) | ((hi_ << (64u - bit_off_)) & mask);                                           \
+            }                                                                                                          \
+            else if constexpr (byte_off_ + 8u <= total_bytes_)                                                         \
+            {                                                                                                          \
+                v_ = (loadU64Fast(in + byte_off_) >> bit_off_) & mask;                                                 \
+            }                                                                                                          \
+            else if constexpr (total_bytes_ >= 8u)                                                                     \
+            {                                                                                                          \
+                constexpr unsigned anchor_ = total_bytes_ - 8u;                                                        \
+                constexpr unsigned shift_ = bitpos_ - anchor_ * 8u;                                                    \
+                static_assert(shift_ + B <= 64u);                                                                      \
+                v_ = (loadU64Fast(in + anchor_) >> shift_) & mask;                                                     \
             }                                                                                                          \
             else                                                                                                       \
             {                                                                                                          \
                 const unsigned char* lp_ = in + byte_off_;                                                             \
-                lo_ = load_partial<total_bytes_ - byte_off_>(lp_);                                                     \
-            }                                                                                                          \
-            uint64_t v_;                                                                                               \
-            if constexpr (bit_off_ + B <= 64u)                                                                         \
-            {                                                                                                          \
-                v_ = (lo_ >> bit_off_) & mask;                                                                         \
-            }                                                                                                          \
-            else                                                                                                       \
-            {                                                                                                          \
-                uint64_t hi_ = static_cast<uint64_t>(in[byte_off_ + 8u]);                                              \
-                v_ = (lo_ >> bit_off_) | ((hi_ << (64u - bit_off_)) & mask);                                           \
+                v_ = (load_partial<total_bytes_ - byte_off_>(lp_) >> bit_off_) & mask;                                 \
             }                                                                                                          \
             store_u64_noslp(out, out_idx_, v_);                                                                        \
         }                                                                                                              \
@@ -595,7 +601,9 @@ static ABPFOR_INLINE const unsigned char* unpack_delta64_block_word(const unsign
     return in + total_bytes;
 }
 
-// Strategy 2 (33 <= B <= 63): byte-aligned load with delta accumulation
+// Strategy 2 (33 <= B <= 63): byte-aligned load with delta accumulation (strictly zero trailing slack).
+// Since K == 32 and B >= 33, total_bytes_ = 4 * B >= 132 >= 8 always, so end-anchored
+// loadU64Fast covers the final element in one movq without any load_partial.
 #define ABPFOR_UNPACK_DELTA64_ELEM(IDX)                                                                                \
     do                                                                                                                 \
     {                                                                                                                  \
@@ -605,25 +613,24 @@ static ABPFOR_INLINE const unsigned char* unpack_delta64_block_word(const unsign
             constexpr unsigned bitpos_ = (IDX) * B;                                                                    \
             constexpr unsigned byte_off_ = bitpos_ / 8u;                                                               \
             constexpr unsigned bit_off_ = bitpos_ % 8u;                                                                \
-            uint64_t lo_;                                                                                              \
-            if constexpr (byte_off_ + 8u <= total_bytes_ + kUnpackSlack)                                               \
-            {                                                                                                          \
-                lo_ = loadU64Fast(in + byte_off_);                                                                     \
-            }                                                                                                          \
-            else                                                                                                       \
-            {                                                                                                          \
-                const unsigned char* lp_ = in + byte_off_;                                                             \
-                lo_ = load_partial<total_bytes_ - byte_off_>(lp_);                                                     \
-            }                                                                                                          \
             uint64_t v_;                                                                                               \
-            if constexpr (bit_off_ + B <= 64u)                                                                         \
+            if constexpr (bit_off_ + B > 64u)                                                                          \
             {                                                                                                          \
-                v_ = (lo_ >> bit_off_) & mask;                                                                         \
-            }                                                                                                          \
-            else                                                                                                       \
-            {                                                                                                          \
+                static_assert(byte_off_ + 9u <= total_bytes_);                                                         \
+                uint64_t lo_ = loadU64Fast(in + byte_off_);                                                            \
                 uint64_t hi_ = static_cast<uint64_t>(in[byte_off_ + 8u]);                                              \
                 v_ = (lo_ >> bit_off_) | ((hi_ << (64u - bit_off_)) & mask);                                           \
+            }                                                                                                          \
+            else if constexpr (byte_off_ + 8u <= total_bytes_)                                                         \
+            {                                                                                                          \
+                v_ = (loadU64Fast(in + byte_off_) >> bit_off_) & mask;                                                 \
+            }                                                                                                          \
+            else                                                                                                       \
+            {                                                                                                          \
+                constexpr unsigned anchor_ = total_bytes_ - 8u;                                                        \
+                constexpr unsigned shift_ = bitpos_ - anchor_ * 8u;                                                    \
+                static_assert(shift_ + B <= 64u);                                                                      \
+                v_ = (loadU64Fast(in + anchor_) >> shift_) & mask;                                                     \
             }                                                                                                          \
             acc += v_;                                                                                                 \
             out[(IDX)] = acc + uint64_t((IDX) + 1u);                                                                   \
@@ -673,9 +680,10 @@ static ABPFOR_INLINE void unpack_delta64_block_interleaved(const unsigned char* 
 
 #undef ABPFOR_UNPACK_DELTA64_ELEM
 
-// Top-level per-B: process 32-element blocks, tail uses plain unpack + prefix-sum
+// Internal-linkage core so baseline and ISA-specific TUs never share COMDAT weak symbols.
 template <unsigned B>
-const unsigned char* unpack_delta64_b(const unsigned char* in, unsigned n, uint64_t* out, uint64_t start)
+static ABPFOR_INLINE const unsigned char* unpack_delta64_b_impl(const unsigned char* in, unsigned n, uint64_t* out,
+                                                                  uint64_t start)
 {
     uint64_t acc = start;
     uint64_t* end = out + (n & ~31u);
@@ -769,6 +777,11 @@ const unsigned char* unpack_delta64_b(const unsigned char* in, unsigned n, uint6
     return tail_end;
 }
 
-using UnpackDelta64Fn = const unsigned char* (*)(const unsigned char*, unsigned, uint64_t*, uint64_t);
+// Top-level per-B (baseline scalar TU instantiations)
+template <unsigned B>
+const unsigned char* unpack_delta64_b(const unsigned char* in, unsigned n, uint64_t* out, uint64_t start)
+{
+    return unpack_delta64_b_impl<B>(in, n, out, start);
+}
 
 } // namespace abpfor::detail::bitops

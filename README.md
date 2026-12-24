@@ -85,7 +85,9 @@ corrupts silently.
 
 ### Decode buffer requirement
 
-The decode input buffer must have at least **3 readable bytes** past the compressed data (the unpacker loads full 64-bit words and discards overflow bits).
+Decode reads strictly within the compressed input bytes — **zero trailing read
+padding is required**. Any exact-sized buffer (`std::vector`, `std::string`,
+`std::span`, or `mmap` slice) can be passed directly to `decode*`.
 
 ### Output buffer size
 
@@ -105,18 +107,15 @@ std::ignore = b256::decodeTail(in, 37, partial.data());
 This library validates nothing — the header lists every precondition the caller
 owns.
 
-Size an **encode** output buffer with `maxCompressedSize`, never with a length a
-previous encode returned. Encode may touch bytes past the length it reports — a
-highly compressible block can report 4 bytes after scribbling a few beyond that —
-so only `maxCompressedSize` is a safe allocation:
+Size an **encode** output buffer with `maxCompressedSize`:
 
 ```cpp
 std::vector<uint8_t> buf(b256::maxCompressedSize<uint32_t>(n));   // safe
-// NOT: buf.resize(previously_returned_length)
 ```
 
-The reported length is exact for *reading back*: decode consumes precisely that
-many bytes, so it is the right value to store on disk and to advance a cursor by.
+The reported length is exact for both writing and reading back: encode never
+writes past the byte count it returns, and decode reads strictly within those
+bytes.
 
 ## Block Format
 

@@ -637,7 +637,11 @@ __attribute__((noinline)) static const unsigned char* unpack_b12_loop(const unsi
                                                                       uint32_t* __restrict out)
 {
     uint32_t* end = out + (n & ~63u);
-    while (out < end)
+    // Every 64-element block strictly before the last element has at least 1 element
+    // (>= 2 bytes) following it, so in[96] is strictly in bounds and Clang keeps full
+    // 8-wide AVX2 vectorization across all 32 pairs.
+    uint32_t* fast_end = (n > 64u) ? (out + ((n - 1u) & ~63u)) : out;
+    while (out < fast_end)
     {
         for (unsigned g = 0; g < 32; ++g)
         {
@@ -648,13 +652,65 @@ __attribute__((noinline)) static const unsigned char* unpack_b12_loop(const unsi
         in += 96;
         out += 64;
     }
-    if (n & 32u)
+    if (out < end)
     {
-        for (unsigned g = 0; g < 16; ++g)
+        // Keep FullUnroll from pre-unrolling before LoopVectorize (which otherwise
+        // falls back to slower GPR->XMM SLP domain crossings).
+#pragma clang loop unroll(disable)
+        for (unsigned g = 0; g < 24; ++g)
         {
             uint32_t w = loadU32Fast(in + g * 3);
             out[g * 2 + 0] = (w >> 0) & 4095;
             out[g * 2 + 1] = (w >> 12) & 4095;
+        }
+#pragma clang loop unroll(disable)
+        for (unsigned g = 24; g < 28; ++g)
+        {
+            uint32_t w = loadU32Fast(in + g * 3);
+            out[g * 2 + 0] = (w >> 0) & 4095;
+            out[g * 2 + 1] = (w >> 12) & 4095;
+        }
+        for (unsigned g = 28; g < 31; ++g)
+        {
+            uint32_t w = loadU32Fast(in + g * 3);
+            out[g * 2 + 0] = (w >> 0) & 4095;
+            out[g * 2 + 1] = (w >> 12) & 4095;
+        }
+        {
+            // End-anchored 32-bit load on bytes [92..95]: zero over-read past byte 95.
+            uint32_t w = loadU32Fast(in + 92) >> 8;
+            out[62] = (w >> 0) & 4095;
+            out[63] = (w >> 12) & 4095;
+        }
+        in += 96;
+        out += 64;
+    }
+    if (n & 32u)
+    {
+#pragma clang loop unroll(disable)
+        for (unsigned g = 0; g < 8; ++g)
+        {
+            uint32_t w = loadU32Fast(in + g * 3);
+            out[g * 2 + 0] = (w >> 0) & 4095;
+            out[g * 2 + 1] = (w >> 12) & 4095;
+        }
+#pragma clang loop unroll(disable)
+        for (unsigned g = 8; g < 12; ++g)
+        {
+            uint32_t w = loadU32Fast(in + g * 3);
+            out[g * 2 + 0] = (w >> 0) & 4095;
+            out[g * 2 + 1] = (w >> 12) & 4095;
+        }
+        for (unsigned g = 12; g < 15; ++g)
+        {
+            uint32_t w = loadU32Fast(in + g * 3);
+            out[g * 2 + 0] = (w >> 0) & 4095;
+            out[g * 2 + 1] = (w >> 12) & 4095;
+        }
+        {
+            uint32_t w = loadU32Fast(in + 44) >> 8;
+            out[30] = (w >> 0) & 4095;
+            out[31] = (w >> 12) & 4095;
         }
         in += 48;
         out += 32;
@@ -668,7 +724,8 @@ __attribute__((noinline)) static const unsigned char* unpack_b24_loop(const unsi
                                                                       uint32_t* __restrict out)
 {
     uint32_t* end = out + (n & ~63u);
-    while (out < end)
+    uint32_t* fast_end = (n > 64u) ? (out + ((n - 1u) & ~63u)) : out;
+    while (out < fast_end)
     {
         for (unsigned i = 0; i < 64; ++i)
         {
@@ -677,12 +734,32 @@ __attribute__((noinline)) static const unsigned char* unpack_b24_loop(const unsi
         in += 192;
         out += 64;
     }
-    if (n & 32u)
+    if (out < end)
     {
-        for (unsigned i = 0; i < 32; ++i)
+        for (unsigned i = 0; i < 56; ++i) // 7 full 8-wide vector groups
         {
             out[i] = loadU32Fast(in + i * 3) & 0xFFFFFF;
         }
+        for (unsigned i = 56; i < 63; ++i)
+        {
+            out[i] = loadU32Fast(in + i * 3) & 0xFFFFFF;
+        }
+        // End-anchored 32-bit load on bytes [188..191]: zero over-read, no mask needed.
+        out[63] = loadU32Fast(in + 188) >> 8;
+        in += 192;
+        out += 64;
+    }
+    if (n & 32u)
+    {
+        for (unsigned i = 0; i < 24; ++i) // 3 full 8-wide vector groups
+        {
+            out[i] = loadU32Fast(in + i * 3) & 0xFFFFFF;
+        }
+        for (unsigned i = 24; i < 31; ++i)
+        {
+            out[i] = loadU32Fast(in + i * 3) & 0xFFFFFF;
+        }
+        out[31] = loadU32Fast(in + 92) >> 8;
         in += 96;
         out += 32;
     }
@@ -774,21 +851,26 @@ template <unsigned B> constexpr bool plainUnpackIsByteAligned()
 // B=12 and B=24 already have dedicated loops that beat this (18.7 and 20.6),
 // so they are not routed here.
 //
-// Read bound: the loop loads 8 bytes from each pair's offset, so it stops
-// while that stays inside the 3 bytes of slack the public API requires after
-// the packed data (see include/abpfor.h, pinned by test_unpack_read_bounds).
-// The remainder goes through the generic path, which honours the same bound.
+// Read bound: strictly zero trailing slack. The main loop stops while an 8-byte
+// load stays within the exact packed byte range; when one final pair remains
+// and at least one prior pair ran (STEP >= 8 - STEP for B >= 16), an end-anchored
+// 8-byte load decodes that final pair in bounds without touching unpack<B>.
 template <unsigned B>
 static inline const unsigned char* unpack_pair_loop(const unsigned char* __restrict in,
                                                     unsigned n, uint32_t* __restrict out)
 {
-    static_assert(B % 4u == 0u && B < 32u);
+    static_assert(B % 4u == 0u && B >= 20u && B < 32u);
     constexpr unsigned STEP = B / 4u;
+    constexpr unsigned BACK = 8u - STEP;
+    static_assert(STEP >= BACK);
+    // Proof that all `pairs = (n >= 3) ? (n - 1) / 2 : 0` 8-byte loads stay strictly in bounds:
+    //   even n = 2k >= 4: last looped pair k-2 reads up to (k-2)*STEP + 8 <= k*STEP (2*STEP >= 8);
+    //                     final pair k-1 reads [k*STEP - 8, k*STEP) (k*STEP >= 2*STEP >= 8).
+    //   odd  n = 2k+1 >= 3: last looped pair k-1 reads up to (k-1)*STEP + 8 <= k*STEP + ceil(B/8).
+    static_assert(2u * STEP >= 8u && STEP + (B + 7u) / 8u >= 8u);
     constexpr uint32_t M = static_cast<uint32_t>((uint64_t{1} << B) - 1u);
 
-    const uint64_t readable = (static_cast<uint64_t>(n) * B + 7u) / 8u + kUnpackSlack;
-    const uint64_t inBounds = readable >= 8u ? ((readable - 8u) / STEP + 1u) : 0u;
-    const unsigned pairs = static_cast<unsigned>((n / 2u) < inBounds ? (n / 2u) : inBounds);
+    const unsigned pairs = (n >= 3u) ? ((n - 1u) / 2u) : 0u;
 
     for (unsigned p = 0; p < pairs; ++p)
     {
@@ -798,7 +880,16 @@ static inline const unsigned char* unpack_pair_loop(const unsigned char* __restr
         in += STEP;
         out += 2;
     }
-    const unsigned done = pairs * 2u;
+    unsigned done = pairs * 2u;
+    if (pairs > 0u && done + 2u <= n)
+    {
+        const uint64_t w = loadU64Fast(in - BACK) >> (BACK * 8u);
+        out[0] = static_cast<uint32_t>(w) & M;
+        out[1] = static_cast<uint32_t>(w >> B) & M;
+        in += STEP;
+        out += 2;
+        done += 2u;
+    }
     if (done == n) return in;
     return unpack<B>(in, n - done, out);
 }

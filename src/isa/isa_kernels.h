@@ -51,6 +51,7 @@ extern const FusedIFn kFusedI8_d1_p1_m1[33];
 extern const ::abpfor::detail::bitops::Pack32Fn kPack32Table[33];
 extern const ::abpfor::detail::bitops::Unpack32Fn kUnpack32Table[33];
 extern const ::abpfor::detail::bitops::UnpackDeltaFn kUnpack32DeltaTable[33];
+extern const ::abpfor::detail::bitops::UnpackDelta64Fn kUnpackDelta64Table[65];
 } // namespace avx2
 
 #endif // ABPFOR_ENABLE_X86_64_ISA

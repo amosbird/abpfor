@@ -288,8 +288,10 @@ static size_t decodeBlockOutliers(const uint8_t* in, unsigned n, T* out, uint8_t
             // Fast fused 64-bit load only when:
             //   1. `pb <= 57u` (worst-case bit_off == 7, 7 + 57 == 64 fits in one uint64_t;
             //      for uint64_t with pb >= 58, a single 64-bit load truncates top bits!), and
-            //   2. `baseBytes >= 5u` (so baseBytes + kUnpackSlack (3) >= 8 bytes readable past last residual byte).
-            if (pb <= 57u && baseBytes >= 5u)
+            //   2. `baseBytes >= 7u` (since byte_off <= resBytes - 1, baseBytes >= 7 guarantees
+            //      every 8-byte load stays strictly inside [resPtr, resPtr + resBytes + baseBytes)
+            //      with zero trailing slack).
+            if (pb <= 57u && baseBytes >= 7u)
             {
                 T pmask = (pb >= sizeof(T) * 8) ? ~T(0) : ((T(1) << pb) - 1);
                 for (unsigned i = 0; i < oc; ++i)

@@ -163,18 +163,13 @@ static void test_pack_edge_cases()
 
 // --- Read bounds ---
 //
-// unpack() reads whole 64-bit words and lets the last one run past the packed
-// bytes rather than assembling it byte by byte. That is a deliberate speed
-// choice, but it means the caller must provide slack after the packed data.
-// The bound is a documented part of the API (see include/abpfor.h), so it is
-// pinned here: a future width-specialised loop that grabs a full u64 per pair
-// would silently widen it, and this test is what stops that.
+// unpack() must read strictly within the exact packed byte range (zero trailing
+// slack). Pinned here across all bit-widths b=1..32 and lengths n=1..128 so any
+// future width-specialised loop that over-reads immediately faults.
 //
-// Method: place the packed data so that exactly kUnpackSlack bytes remain
-// before an unmapped page. Any read beyond the documented bound faults.
+// Method: place the packed data flush against an unmapped PROT_NONE guard page.
 // The asm barriers are required -- without them the compiler deletes the call
 // as dead and the guard page never fires, so the test would pass vacuously.
-static constexpr unsigned kUnpackSlack = 3;
 
 static void test_unpack_read_bounds()
 {
@@ -204,8 +199,7 @@ static void test_unpack_read_bounds()
             if (region == MAP_FAILED) return;
             CHECK(mprotect(region + pageSize, pageSize, PROT_NONE) == 0, "mprotect failed");
 
-            uint8_t* tight = reinterpret_cast<uint8_t*>(
-                region + pageSize - packedBytes - kUnpackSlack);
+            uint8_t* tight = reinterpret_cast<uint8_t*>(region + pageSize - packedBytes);
             std::memcpy(tight, packed, packedBytes);
 
             std::memset(decoded, 0, sizeof(decoded));

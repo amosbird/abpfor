@@ -134,6 +134,8 @@ if(ABPFOR_IS_X86_64)
     src/isa/x86_avx2_pack32_enc.cpp
     src/isa/x86_avx2_pack32_dec.cpp
     src/isa/x86_avx2_pack_delta32.cpp
+    src/isa/x86_avx2_pack_delta64_1_32.cpp
+    src/isa/x86_avx2_pack_delta64_33_64.cpp
     src/isa/x86_avx2_codec.cpp
   )
   set_source_files_properties(${ABPFOR_SSE42_SOURCES} PROPERTIES COMPILE_OPTIONS "-msse4.2;-mpopcnt")

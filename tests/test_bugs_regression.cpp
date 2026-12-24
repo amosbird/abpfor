@@ -1,15 +1,15 @@
-// Regression tests for every empirically reproduced bug fixed in abpfor:
-//   1. Constant block (kSpecial) read over-read > kUnpackSlack=3 and write overflow
-//      past reported length (codec_backend.h / block.h).
-//   2. Unpack read over-reads > kUnpackSlack=3:
-//      - unpack<uint64_t> (B = 33..63, especially B = 58..63)
-//      - unpack_delta<uint32_t> (B = 1..32, K = 32 last word)
-//      - unpack_delta<uint64_t> (B = 1..64, K = 32 last word and Strategy 2)
-//      - decodeTail sparse outlier when b == 0 / baseBytes < 5
-//   3. pack<uint32_t> B = 12 write overflow past packedBytes(n, 12) (pack_b12_loop).
-//   4. decodeTail uint64_t sparse outlier top-bit truncation for pb = 58..63, oc >= 2.
-//   5. Unaligned pointer dereferences under UBSan across block.h bitmap popcount,
-//      pack_internal.h, pack32.h (b=12/b=24), and scalar_interleaved.h (offsets 0..7).
+// Regression tests for every empirically reproduced bug fixed in abpfor, plus
+// strict zero-slack (0 trailing bytes) read and write guard-page verification:
+//   1. Constant block (kSpecial) read over-read and write overflow past reported length.
+//   2. Zero-slack exact read & write bounds across:
+//      - pack/unpack<uint32_t> (B = 1..32, n = 1..128; active + scalar, incl. b=12/20/24/28)
+//      - pack/unpack<uint64_t> (B = 1..64, n = 1..128; Strategy 1 & Strategy 2)
+//      - unpack_delta<uint32_t> (B = 1..32, n = 1..128; active + scalar)
+//      - unpack_delta<uint64_t> (B = 1..64, n = 1..128)
+//      - b128 / b256 / tail decode & encode across all block types and ISA backends
+//   3. Sparse tail outlier bounds (baseBytes = 0..8) and uint64_t pb = 58..63 top-bit
+//      truncation regression.
+//   4. Unaligned pointer dereferences under UBSan across offsets 0..7 on all backends.
 
 #include "abpfor.h"
 #include "core/pack.h"
@@ -89,14 +89,13 @@ void testConstantBlockBounds(const GuardRegion& gr)
         sz = abpfor::b256::encodeTail(in256, 37, wTail);
         check(sz == exactSz, "tail u32 constant encode exact size");
 
-        // Exact read bounds with kUnpackSlack = 3
-        uint8_t* rBuf = gr.endAligned(exactSz + abpfor::kUnpackSlack);
-        std::memmove(rBuf, w256, exactSz);
+        // Exact read bounds with 0 trailing bytes before PROT_NONE guard page
+        uint8_t* rBuf = gr.endAligned(exactSz);
         uint32_t out[256] = {};
-        check(abpfor::b256::decodeBlock(rBuf, out) == exactSz, "b256 u32 constant decode exact slack");
+        check(abpfor::b256::decodeBlock(rBuf, out) == exactSz, "b256 u32 constant decode zero slack");
         check(out[0] == val && out[255] == val, "b256 u32 constant decode values");
-        check(abpfor::b128::decodeBlock(rBuf, out) == exactSz, "b128 u32 constant decode exact slack");
-        check(abpfor::b256::decodeTail(rBuf, 37, out) == exactSz, "tail u32 constant decode exact slack");
+        check(abpfor::b128::decodeBlock(rBuf, out) == exactSz, "b128 u32 constant decode zero slack");
+        check(abpfor::b256::decodeTail(rBuf, 37, out) == exactSz, "tail u32 constant decode zero slack");
     }
 
     for (unsigned b = 1; b <= 62; ++b)
@@ -112,7 +111,7 @@ void testConstantBlockBounds(const GuardRegion& gr)
             d1in[i] = (val + 1ull) * (i + 1u);
         }
 
-        // Plain constant write + read bounds
+        // Plain constant write + read bounds (0 trailing bytes)
         uint8_t* w256 = gr.endAligned(exactSz);
         check(abpfor::b256::encodeBlock(in256, w256) == exactSz, "b256 u64 constant encode exact write");
         uint8_t* w128 = gr.endAligned(exactSz);
@@ -120,21 +119,19 @@ void testConstantBlockBounds(const GuardRegion& gr)
         uint8_t* wTail = gr.endAligned(exactSz);
         check(abpfor::b256::encodeTail(in256, 37, wTail) == exactSz, "tail u64 constant encode exact write");
 
-        uint8_t* rBuf = gr.endAligned(exactSz + abpfor::kUnpackSlack);
-        std::memmove(rBuf, w256, exactSz);
+        uint8_t* rBuf = gr.endAligned(exactSz);
         uint64_t out[256] = {};
-        check(abpfor::b256::decodeBlock(rBuf, out) == exactSz, "b256 u64 constant decode exact slack");
+        check(abpfor::b256::decodeBlock(rBuf, out) == exactSz, "b256 u64 constant decode zero slack");
         check(out[0] == val && out[255] == val, "b256 u64 constant decode values");
-        check(abpfor::b128::decodeBlock(rBuf, out) == exactSz, "b128 u64 constant decode exact slack");
-        check(abpfor::b256::decodeTail(rBuf, 37, out) == exactSz, "tail u64 constant decode exact slack");
+        check(abpfor::b128::decodeBlock(rBuf, out) == exactSz, "b128 u64 constant decode zero slack");
+        check(abpfor::b256::decodeTail(rBuf, 37, out) == exactSz, "tail u64 constant decode zero slack");
 
-        // Delta1 constant write + read bounds
+        // Delta1 constant write + read bounds (0 trailing bytes)
         if (b <= 54) // keep (val + 1) * 256 without overflow
         {
             uint8_t* wd = gr.endAligned(exactSz);
             check(abpfor::b256::encodeBlockDelta1(d1in, wd, uint64_t{0}) == exactSz, "b256 u64 d1 constant write");
-            uint8_t* rd = gr.endAligned(exactSz + abpfor::kUnpackSlack);
-            std::memmove(rd, wd, exactSz);
+            uint8_t* rd = gr.endAligned(exactSz);
             check(abpfor::b256::decodeBlockDelta1(rd, out, uint64_t{0}) == exactSz, "b256 u64 d1 constant read");
             check(out[255] == d1in[255], "b256 u64 d1 constant value");
             check(abpfor::b256::decodeTailDelta1(rd, 37, out, uint64_t{0}) == exactSz, "tail u64 d1 constant read");
@@ -143,12 +140,43 @@ void testConstantBlockBounds(const GuardRegion& gr)
     }
 }
 
-void testUnpackSlackBounds(const GuardRegion& gr)
+void testZeroSlackPackUnpackBounds(const GuardRegion& gr)
 {
-    // 1. unpack<uint64_t> across all b=1..64, n=1..128 with exact kUnpackSlack=3
+    // 1. pack/unpack<uint32_t> across ALL b=1..32, n=1..128 with 0-byte read & write slack
+    //    (explicitly exercises BOTH active/AVX2 and baseline scalar tables, incl. b=12/20/24/28)
+    {
+        uint32_t in[128], out[128];
+        for (unsigned b = 1; b <= 32; ++b)
+        {
+            const uint32_t m = abpfor::mask<uint32_t>(b);
+            for (unsigned i = 0; i < 128; ++i) in[i] = (0x9E3779B9u * (i + 1u)) & m;
+
+            for (unsigned n = 1; n <= 128; ++n)
+            {
+                const size_t exactSz = abpfor::packedBytes(n, b);
+                uint8_t* p = gr.endAligned(exactSz);
+
+                // Exact write + read on active table
+                uint8_t* end = abpfor::pack(in, n, p, b);
+                check(static_cast<size_t>(end - p) == exactSz, "pack32 active exact write");
+                const uint8_t* r = abpfor::unpack(p, n, out, b);
+                check(static_cast<size_t>(r - p) == exactSz, "unpack32 active zero-slack consumed");
+                check(std::memcmp(out, in, n * sizeof(uint32_t)) == 0, "unpack32 active roundtrip");
+
+                // Exact write + read on baseline scalar table
+                unsigned char* ends = abpfor::detail::bitops::pack32_table_scalar[b](in, n, p);
+                check(static_cast<size_t>(ends - p) == exactSz, "pack32 scalar exact write");
+                std::memset(out, 0, n * sizeof(uint32_t));
+                const unsigned char* rs = abpfor::detail::bitops::unpack32_table_scalar[b](p, n, out);
+                check(static_cast<size_t>(rs - p) == exactSz, "unpack32 scalar zero-slack consumed");
+                check(std::memcmp(out, in, n * sizeof(uint32_t)) == 0, "unpack32 scalar roundtrip");
+            }
+        }
+    }
+
+    // 2. pack/unpack<uint64_t> across ALL b=1..64, n=1..128 with 0-byte read & write slack
     {
         uint64_t in[128], out[128];
-        uint8_t tmp[128 * 8 + 16];
         for (unsigned b = 1; b <= 64; ++b)
         {
             const uint64_t m = abpfor::mask<uint64_t>(b);
@@ -156,22 +184,21 @@ void testUnpackSlackBounds(const GuardRegion& gr)
 
             for (unsigned n = 1; n <= 128; ++n)
             {
-                uint8_t* end = abpfor::pack(in, n, tmp, b);
-                const size_t sz = static_cast<size_t>(end - tmp);
-                uint8_t* p = gr.endAligned(sz + abpfor::kUnpackSlack);
-                std::memcpy(p, tmp, sz);
+                const size_t exactSz = abpfor::packedBytes(n, b);
+                uint8_t* p = gr.endAligned(exactSz);
+                uint8_t* end = abpfor::pack(in, n, p, b);
+                check(static_cast<size_t>(end - p) == exactSz, "pack64 exact write");
                 const uint8_t* r = abpfor::unpack(p, n, out, b);
-                check(static_cast<size_t>(r - p) == sz, "unpack64 consumed != packed");
+                check(static_cast<size_t>(r - p) == exactSz, "unpack64 zero-slack consumed");
                 check(std::memcmp(out, in, n * sizeof(uint64_t)) == 0, "unpack64 roundtrip");
             }
         }
     }
 
-    // 2. unpack_delta<uint32_t> across all b=1..32, n=1..128 with exact kUnpackSlack=3
+    // 3. unpack_delta<uint32_t> across ALL b=1..32, n=1..128 with 0-byte read slack
     //    (explicitly exercises BOTH baseline scalar AND active/AVX2 tables!)
     {
         uint32_t deltas[128], out[128];
-        uint8_t tmp[128 * 4 + 16];
         for (unsigned b = 1; b <= 32; ++b)
         {
             const uint32_t m = abpfor::mask<uint32_t>(b);
@@ -179,14 +206,13 @@ void testUnpackSlackBounds(const GuardRegion& gr)
 
             for (unsigned n = 1; n <= 128; ++n)
             {
-                uint8_t* end = abpfor::pack(deltas, n, tmp, b);
-                const size_t sz = static_cast<size_t>(end - tmp);
-                uint8_t* p = gr.endAligned(sz + abpfor::kUnpackSlack);
-                std::memcpy(p, tmp, sz);
+                const size_t exactSz = abpfor::packedBytes(n, b);
+                uint8_t* p = gr.endAligned(exactSz);
+                (void)abpfor::pack(deltas, n, p, b);
 
                 // Active (AVX2 on AVX2 hosts)
                 const uint8_t* r = abpfor::unpack_delta(p, n, out, b, 100u);
-                check(static_cast<size_t>(r - p) == sz, "unpack_delta32 active consumed != packed");
+                check(static_cast<size_t>(r - p) == exactSz, "unpack_delta32 active zero-slack consumed");
                 uint32_t acc = 100u;
                 bool ok = true;
                 for (unsigned i = 0; i < n; ++i)
@@ -199,7 +225,7 @@ void testUnpackSlackBounds(const GuardRegion& gr)
                 // Baseline scalar table (never skipped even on AVX2 hosts)
                 const unsigned char* rs =
                     abpfor::detail::bitops::unpack32_delta_table_scalar[b](p, n, out, 100u);
-                check(static_cast<size_t>(rs - p) == sz, "unpack_delta32 scalar consumed != packed");
+                check(static_cast<size_t>(rs - p) == exactSz, "unpack_delta32 scalar zero-slack consumed");
                 acc = 100u;
                 ok = true;
                 for (unsigned i = 0; i < n; ++i)
@@ -212,10 +238,10 @@ void testUnpackSlackBounds(const GuardRegion& gr)
         }
     }
 
-    // 3. unpack_delta<uint64_t> across all b=1..64, n=1..128 with exact kUnpackSlack=3
+    // 4. unpack_delta<uint64_t> across ALL b=1..64, n=1..128 with 0-byte read slack
+    //    (explicitly exercises BOTH active/AVX2 AND baseline scalar tables!)
     {
         uint64_t deltas[128], out[128];
-        uint8_t tmp[128 * 8 + 16];
         for (unsigned b = 1; b <= 64; ++b)
         {
             const uint64_t m = abpfor::mask<uint64_t>(b);
@@ -223,12 +249,12 @@ void testUnpackSlackBounds(const GuardRegion& gr)
 
             for (unsigned n = 1; n <= 128; ++n)
             {
-                uint8_t* end = abpfor::pack(deltas, n, tmp, b);
-                const size_t sz = static_cast<size_t>(end - tmp);
-                uint8_t* p = gr.endAligned(sz + abpfor::kUnpackSlack);
-                std::memcpy(p, tmp, sz);
+                const size_t exactSz = abpfor::packedBytes(n, b);
+                uint8_t* p = gr.endAligned(exactSz);
+                (void)abpfor::pack(deltas, n, p, b);
+
                 const uint8_t* r = abpfor::unpack_delta(p, n, out, b, 100ull);
-                check(static_cast<size_t>(r - p) == sz, "unpack_delta64 consumed != packed");
+                check(static_cast<size_t>(r - p) == exactSz, "unpack_delta64 active zero-slack consumed");
                 uint64_t acc = 100ull;
                 bool ok = true;
                 for (unsigned i = 0; i < n; ++i)
@@ -236,56 +262,50 @@ void testUnpackSlackBounds(const GuardRegion& gr)
                     acc += deltas[i] + 1ull;
                     if (out[i] != acc) { ok = false; break; }
                 }
-                check(ok, "unpack_delta64 roundtrip");
+                check(ok, "unpack_delta64 active roundtrip");
+
+                std::memset(out, 0, n * sizeof(uint64_t));
+                const unsigned char* rs =
+                    abpfor::detail::bitops::unpack_delta64_table_scalar[b](p, n, out, 100ull);
+                check(static_cast<size_t>(rs - p) == exactSz, "unpack_delta64 scalar zero-slack consumed");
+                acc = 100ull;
+                ok = true;
+                for (unsigned i = 0; i < n; ++i)
+                {
+                    acc += deltas[i] + 1ull;
+                    if (out[i] != acc) { ok = false; break; }
+                }
+                check(ok, "unpack_delta64 scalar roundtrip");
             }
-        }
-    }
-
-    // 4. pack32 b=12 exact write bounds (BOTH baseline scalar & active/AVX2 tables)
-    {
-        uint32_t in[128], out[128];
-        for (unsigned i = 0; i < 128; ++i) in[i] = (i * 37u + 13u) & 4095u;
-        const unsigned ns[] = {32, 64, 96, 128};
-        for (unsigned n : ns)
-        {
-            const size_t exactSz = abpfor::packedBytes(n, 12);
-            uint8_t* w = gr.endAligned(exactSz);
-            uint8_t* end = abpfor::pack(in, n, w, 12);
-            check(static_cast<size_t>(end - w) == exactSz, "pack32 active b=12 exact write bounds");
-
-            unsigned char* ends = abpfor::detail::bitops::pack32_table_scalar[12](in, n, w);
-            check(static_cast<size_t>(ends - w) == exactSz, "pack32 scalar b=12 exact write bounds");
-
-            uint8_t* r = gr.endAligned(exactSz + abpfor::kUnpackSlack);
-            std::memmove(r, w, exactSz);
-            abpfor::unpack(r, n, out, 12);
-            check(std::memcmp(out, in, n * sizeof(uint32_t)) == 0, "pack32 active b=12 roundtrip");
-            std::memset(out, 0, sizeof(out));
-            abpfor::detail::bitops::unpack32_table_scalar[12](r, n, out);
-            check(std::memcmp(out, in, n * sizeof(uint32_t)) == 0, "pack32 scalar b=12 roundtrip");
         }
     }
 }
 
 void testSparseTailBoundsAndHighPb(const GuardRegion& gr)
 {
-    // 1. Sparse outlier with b=0 (baseBytes == 0 < 5) + exact kUnpackSlack=3 guard page
+    // 1. Sparse outlier across small baseBytes = 0..8 (b = 0, 1, 2; n = 8..64) with 0-byte guard page
+    for (unsigned b = 0; b <= 2; ++b)
     {
-        uint32_t in[64] = {};
-        in[5] = 1u; // b=0, oc=1, pb=1 -> sparse outlier with 0 trailing base bytes!
-        uint8_t tmp[512];
-        const size_t sz = abpfor::b256::encodeTail(in, 64, tmp);
-        uint8_t* p = gr.endAligned(sz + abpfor::kUnpackSlack);
-        std::memcpy(p, tmp, sz);
-        uint32_t out[64] = {};
-        check(abpfor::b256::decodeTail(p, 64, out) == sz, "sparse b=0 tail decode consumed");
-        check(std::memcmp(out, in, sizeof(in)) == 0, "sparse b=0 tail decode roundtrip");
+        const uint32_t baseMask = (b == 0) ? 0u : ((1u << b) - 1u);
+        for (unsigned n : {8u, 16u, 24u, 32u, 48u, 56u, 64u})
+        {
+            uint32_t in[64] = {};
+            for (unsigned i = 0; i < n; ++i) in[i] = i & baseMask;
+            in[5] = (1u << (b + 12u)) | baseMask;
+            uint8_t tmp[512];
+            const size_t sz = abpfor::b256::encodeTail(in, n, tmp);
+            uint8_t* p = gr.endAligned(sz);
+            std::memcpy(p, tmp, sz);
+            uint32_t out[64] = {};
+            check(abpfor::b256::decodeTail(p, n, out) == sz, "sparse small-baseBytes tail zero-slack consumed");
+            check(std::memcmp(out, in, n * sizeof(uint32_t)) == 0, "sparse small-baseBytes tail roundtrip");
+        }
     }
 
     // 2. Sparse outlier with uint64_t and pb = 58..63, oc >= 2 (previously silent top-bit truncation!)
     for (unsigned pb = 58; pb <= 63; ++pb)
     {
-        const unsigned b = 64u - pb; // b = 1..6 -> baseBytes = ceil(100*b/8) >= 13 >= 5
+        const unsigned b = 64u - pb; // b = 1..6 -> baseBytes = ceil(100*b/8) >= 13 >= 7
         uint64_t in[100];
         const uint64_t baseMask = (uint64_t(1) << b) - 1ull;
         for (unsigned i = 0; i < 100; ++i) in[i] = i & baseMask;
@@ -295,11 +315,104 @@ void testSparseTailBoundsAndHighPb(const GuardRegion& gr)
 
         uint8_t tmp[1024];
         const size_t sz = abpfor::b256::encodeTail(in, 100, tmp);
-        uint8_t* p = gr.endAligned(sz + abpfor::kUnpackSlack);
+        uint8_t* p = gr.endAligned(sz);
         std::memcpy(p, tmp, sz);
         uint64_t out[100] = {};
-        check(abpfor::b256::decodeTail(p, 100, out) == sz, "sparse u64 pb>=58 consumed");
+        check(abpfor::b256::decodeTail(p, 100, out) == sz, "sparse u64 pb>=58 zero-slack consumed");
         check(std::memcmp(out, in, sizeof(in)) == 0, "sparse u64 pb>=58 silent truncation regression");
+    }
+}
+
+void testAllBackendsZeroSlack(const GuardRegion& gr)
+{
+    // Verify EVERY supported ISA backend reads & writes with 0 trailing bytes across
+    // all block encodings (all-zero, constant, bitpack-only, sparse, bitmap, raw)
+    // for b128 & b256, uint32_t & uint64_t, plain & delta1.
+    std::vector<std::vector<uint32_t>> u32Sets;
+    {
+        std::vector<uint32_t> z(256, 0u);
+        u32Sets.push_back(z);
+        std::vector<uint32_t> c(256, 0x12345u);
+        u32Sets.push_back(c);
+        std::vector<uint32_t> bp(256);
+        for (unsigned i = 0; i < 256; ++i) bp[i] = (i * 19u) & 0xFFFu;
+        u32Sets.push_back(bp);
+        std::vector<uint32_t> sp(256);
+        for (unsigned i = 0; i < 256; ++i) sp[i] = (i == 13 || i == 200) ? 0x0ABCDEF0u : (i & 7u);
+        u32Sets.push_back(sp);
+        std::vector<uint32_t> bm(256);
+        for (unsigned i = 0; i < 256; ++i) bm[i] = (i % 5 == 0) ? (0x00ABC000u | (i & 15u)) : (i & 15u);
+        u32Sets.push_back(bm);
+        std::vector<uint32_t> rw(256);
+        for (unsigned i = 0; i < 256; ++i) rw[i] = 0x80000000u ^ (i * 0x9E3779B9u);
+        u32Sets.push_back(rw);
+    }
+
+    std::vector<std::vector<uint64_t>> u64Sets;
+    {
+        std::vector<uint64_t> z(256, 0ull);
+        u64Sets.push_back(z);
+        std::vector<uint64_t> c(256, 0x123456789ABCull);
+        u64Sets.push_back(c);
+        std::vector<uint64_t> bp(256);
+        for (unsigned i = 0; i < 256; ++i) bp[i] = (0x9E3779B97F4A7C15ull * (i + 1u)) & ((1ull << 45) - 1ull);
+        u64Sets.push_back(bp);
+        std::vector<uint64_t> bm(256);
+        for (unsigned i = 0; i < 256; ++i)
+            bm[i] = (i % 5 == 0) ? (0x123456789ABC0000ull | (i & 15u)) : (i & 15u);
+        u64Sets.push_back(bm);
+        std::vector<uint64_t> rw(256);
+        for (unsigned i = 0; i < 256; ++i) rw[i] = 0x8000000000000000ull ^ (0x9E3779B97F4A7C15ull * (i + 1u));
+        u64Sets.push_back(rw);
+    }
+
+    uint8_t scratch[4096];
+    for (size_t bi = 0; bi < abpfor::detail::compiledBackendCount(); ++bi)
+    {
+        const auto* vt = abpfor::detail::compiledBackendAt(bi);
+        if (!vt || !abpfor::detail::isBackendSupportedOnCpu(vt->name)) continue;
+
+        for (const auto& s : u32Sets)
+        {
+            uint32_t out[256] = {};
+            size_t sz128 = vt->b128_encode_block_u32(s.data(), scratch);
+            uint8_t* p128 = gr.endAligned(sz128);
+            check(vt->b128_encode_block_u32(s.data(), p128) == sz128, "backend b128 u32 zero-slack write");
+            check(vt->b128_decode_block_u32(p128, out) == sz128, "backend b128 u32 zero-slack read");
+            check(std::memcmp(out, s.data(), 128 * sizeof(uint32_t)) == 0, "backend b128 u32 roundtrip");
+
+            size_t sz256 = vt->b256_encode_block_u32(s.data(), scratch);
+            uint8_t* p256 = gr.endAligned(sz256);
+            check(vt->b256_encode_block_u32(s.data(), p256) == sz256, "backend b256 u32 zero-slack write");
+            check(vt->b256_decode_block_u32(p256, out) == sz256, "backend b256 u32 zero-slack read");
+            check(std::memcmp(out, s.data(), 256 * sizeof(uint32_t)) == 0, "backend b256 u32 roundtrip");
+
+            // Sorted delta1 variant
+            uint32_t sorted[256];
+            uint32_t acc = 7u;
+            for (unsigned i = 0; i < 256; ++i) { acc += (s[i] & 0xFFFFFu) + 1u; sorted[i] = acc; }
+            size_t d256 = vt->b256_encode_block_delta1_u32(sorted, scratch, 7u);
+            uint8_t* pd = gr.endAligned(d256);
+            check(vt->b256_encode_block_delta1_u32(sorted, pd, 7u) == d256, "backend b256 u32 d1 zero-slack write");
+            check(vt->b256_decode_block_delta1_u32(pd, out, 7u) == d256, "backend b256 u32 d1 zero-slack read");
+            check(std::memcmp(out, sorted, 256 * sizeof(uint32_t)) == 0, "backend b256 u32 d1 roundtrip");
+        }
+
+        for (const auto& s : u64Sets)
+        {
+            uint64_t out[256] = {};
+            size_t sz128 = vt->b128_encode_block_u64(s.data(), scratch);
+            uint8_t* p128 = gr.endAligned(sz128);
+            check(vt->b128_encode_block_u64(s.data(), p128) == sz128, "backend b128 u64 zero-slack write");
+            check(vt->b128_decode_block_u64(p128, out) == sz128, "backend b128 u64 zero-slack read");
+            check(std::memcmp(out, s.data(), 128 * sizeof(uint64_t)) == 0, "backend b128 u64 roundtrip");
+
+            size_t sz256 = vt->b256_encode_block_u64(s.data(), scratch);
+            uint8_t* p256 = gr.endAligned(sz256);
+            check(vt->b256_encode_block_u64(s.data(), p256) == sz256, "backend b256 u64 zero-slack write");
+            check(vt->b256_decode_block_u64(p256, out) == sz256, "backend b256 u64 zero-slack read");
+            check(std::memcmp(out, s.data(), 256 * sizeof(uint64_t)) == 0, "backend b256 u64 roundtrip");
+        }
     }
 }
 
@@ -411,14 +524,17 @@ int main()
 {
     GuardRegion gr;
 
-    std::printf("=== Constant block (kSpecial) read/write bounds ===\n");
+    std::printf("=== Constant block (kSpecial) 0-slack read/write bounds ===\n");
     testConstantBlockBounds(gr);
 
-    std::printf("=== Unpack kUnpackSlack=3 & pack b=12 bounds ===\n");
-    testUnpackSlackBounds(gr);
+    std::printf("=== Zero-slack pack/unpack/unpack_delta (u32 & u64, all B & n) ===\n");
+    testZeroSlackPackUnpackBounds(gr);
 
-    std::printf("=== Sparse tail b=0 & u64 pb>=58 regression ===\n");
+    std::printf("=== Sparse tail small-baseBytes & u64 pb>=58 (0-slack) ===\n");
     testSparseTailBoundsAndHighPb(gr);
+
+    std::printf("=== All ISA backends 0-slack read/write bounds (all block types) ===\n");
+    testAllBackendsZeroSlack(gr);
 
     std::printf("=== Unaligned buffer UBSan regression (offsets 0..7) ===\n");
     testUnalignedBuffers();

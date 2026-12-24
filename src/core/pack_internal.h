@@ -14,14 +14,8 @@ namespace abpfor::detail::bitops
 {
 
 // --- Load/store helpers ---
-
-// Bit unpacking loads whole 64-bit words and lets the final load run past the
-// packed bits rather than assembling that word byte by byte. The extra bytes
-// are read but discarded, so the caller must leave this many readable bytes
-// after the compressed data. Documented in include/abpfor.h and pinned by
-// test_unpack_read_bounds in tests/test_pack.cpp -- do not raise it without
-// updating both.
-inline constexpr unsigned kUnpackSlack = 3;
+// All bitpack encode/decode paths read and write strictly within the exact
+// packed byte range (zero trailing slack required).
 
 // Unaligned little-endian load/store via std::memcpy: compiles to a single mov
 // on x86-64 / AArch64 with zero strict-aliasing or alignment UB under UBSan.

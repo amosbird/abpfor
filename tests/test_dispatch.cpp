@@ -150,8 +150,8 @@ void testCrossIsaFor(const std::vector<const abpfor::detail::BackendVTable*>& ba
         // Plain datasets
         for (const auto& data : makeTestDatasets<T>(n, false))
         {
-            const size_t cap = (BS == 128) ? abpfor::b128::maxCompressedSize<T>(n) + abpfor::kUnpackSlack
-                                           : abpfor::b256::maxCompressedSize<T>(n) + abpfor::kUnpackSlack;
+            const size_t cap = (BS == 128) ? abpfor::b128::maxCompressedSize<T>(n)
+                                           : abpfor::b256::maxCompressedSize<T>(n);
 
             std::vector<std::vector<uint8_t>> encoded(backends.size());
             std::vector<size_t> encSizes(backends.size());
@@ -217,8 +217,8 @@ void testCrossIsaFor(const std::vector<const abpfor::detail::BackendVTable*>& ba
             for (unsigned i = 1; i < n && strictlyIncreasing; ++i)
                 if (data[i] <= data[i - 1]) strictlyIncreasing = false;
 
-            const size_t cap = (BS == 128) ? abpfor::b128::maxCompressedSize<T>(n) + abpfor::kUnpackSlack
-                                           : abpfor::b256::maxCompressedSize<T>(n) + abpfor::kUnpackSlack;
+            const size_t cap = (BS == 128) ? abpfor::b128::maxCompressedSize<T>(n)
+                                           : abpfor::b256::maxCompressedSize<T>(n);
 
             for (int mode = 0; mode < 2; ++mode)
             {
@@ -326,7 +326,7 @@ void testCrossIsaTails(const std::vector<const abpfor::detail::BackendVTable*>& 
     {
         for (const auto& data : makeTestDatasets<T>(n, false))
         {
-            const size_t cap = abpfor::b256::maxCompressedSize<T>(n) + abpfor::kUnpackSlack;
+            const size_t cap = abpfor::b256::maxCompressedSize<T>(n);
             std::vector<std::vector<uint8_t>> encoded(backends.size());
             std::vector<size_t> encSizes(backends.size());
             for (size_t bi = 0; bi < backends.size(); ++bi)
@@ -365,7 +365,7 @@ void testCrossIsaTails(const std::vector<const abpfor::detail::BackendVTable*>& 
             bool strictlyIncreasing = (data[0] > start);
             for (unsigned i = 1; i < n && strictlyIncreasing; ++i)
                 if (data[i] <= data[i - 1]) strictlyIncreasing = false;
-            const size_t cap = abpfor::b256::maxCompressedSize<T>(n) + abpfor::kUnpackSlack;
+            const size_t cap = abpfor::b256::maxCompressedSize<T>(n);
 
             for (int mode = 0; mode < 2; ++mode)
             {
@@ -480,6 +480,44 @@ void testScalarVsAvx2Bitops()
                     abpfor::isa::avx2::kUnpack32DeltaTable[b](bufScalar.data(), n, outDeltaAvx2.data(), 42u);
                 check(static_cast<size_t>(ddAvx2 - bufScalar.data()) == szScalar && outDeltaAvx2 == outDeltaScalar,
                       "avx2 vs scalar unpack32_delta equivalence");
+            }
+#endif
+        }
+    }
+
+    // Directly exercise baseline scalar vs AVX2 unpack_delta64 tables across b=1..64.
+    std::mt19937_64 rng64(8888);
+    for (unsigned b = 1; b <= 64; ++b)
+    {
+        const uint64_t m = abpfor::mask<uint64_t>(b);
+        for (unsigned n : ns)
+        {
+            std::vector<uint64_t> in(n);
+            for (unsigned i = 0; i < n; ++i) in[i] = rng64() & m;
+
+            std::vector<unsigned char> buf(n * 8u + 16u, 0xBB);
+            unsigned char* endP = abpfor::pack(in.data(), n, buf.data(), b);
+            const size_t sz = static_cast<size_t>(endP - buf.data());
+
+            std::vector<uint64_t> outScalar(n, 0ull);
+            const unsigned char* ds =
+                abpfor::detail::bitops::unpack_delta64_table_scalar[b](buf.data(), n, outScalar.data(), 42ull);
+            check(static_cast<size_t>(ds - buf.data()) == sz, "scalar unpack_delta64 consumed");
+            uint64_t acc = 42ull;
+            for (unsigned i = 0; i < n; ++i)
+            {
+                acc += in[i] + 1ull;
+                check(outScalar[i] == acc, "scalar unpack_delta64 values");
+            }
+
+#if ABPFOR_ENABLE_X86_64_ISA
+            if (abpfor::detail::cpuSupportsAvx2())
+            {
+                std::vector<uint64_t> outAvx2(n, 0ull);
+                const unsigned char* da =
+                    abpfor::isa::avx2::kUnpackDelta64Table[b](buf.data(), n, outAvx2.data(), 42ull);
+                check(static_cast<size_t>(da - buf.data()) == sz && outAvx2 == outScalar,
+                      "avx2 vs scalar unpack_delta64 equivalence");
             }
 #endif
         }
