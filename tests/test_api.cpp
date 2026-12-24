@@ -14,12 +14,6 @@
 
 static int failures = 0;
 
-#if ABPFOR_ARCH_X86
-#ifndef ABPFOR_HAS_FUSED_I8_BITMAP_ENCODE
-#error "production fused I8 bitmap encoder is required on x86"
-#endif
-#endif
-
 #define CHECK(cond, ...)                                    \
     do {                                                    \
         if (!(cond)) {                                      \

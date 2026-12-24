@@ -38,12 +38,12 @@ namespace abpfor
 // The compiler also inserts xor-break to avoid the lzcnt false-dependency
 // on Haswell–Coffee Lake. No inline asm needed.
 
-ABPFOR_INLINE unsigned bitwidth(uint32_t v)
+static ABPFOR_INLINE unsigned bitwidth(uint32_t v)
 {
     return 32u - (v ? static_cast<unsigned>(__builtin_clz(v)) : 32u);
 }
 
-ABPFOR_INLINE unsigned bitwidth(uint64_t v)
+static ABPFOR_INLINE unsigned bitwidth(uint64_t v)
 {
     return 64u - (v ? static_cast<unsigned>(__builtin_clzll(v)) : 64u);
 }
@@ -55,7 +55,7 @@ ABPFOR_INLINE unsigned bitwidth(uint64_t v)
 // Branchless: uses the trick that (1<<b)-1 is UB for b=32/64, so we
 // special-case via a conditional that compilers eliminate into cmov.
 
-template <typename T> ABPFOR_INLINE constexpr T mask(unsigned b)
+template <typename T> static ABPFOR_INLINE constexpr T mask(unsigned b)
 {
     static_assert(std::is_unsigned_v<T>);
     constexpr unsigned W = sizeof(T) * 8;
@@ -70,7 +70,7 @@ template <typename T> ABPFOR_INLINE constexpr T mask(unsigned b)
 // Uses memcpy (optimised to single mov by any modern compiler on x86).
 // Explicit little-endian: no-op on x86, byte-swap on big-endian.
 
-template <typename T> ABPFOR_INLINE T loadu(const uint8_t* p)
+template <typename T> static ABPFOR_INLINE T loadu(const uint8_t* p)
 {
     static_assert(std::is_unsigned_v<T>);
     T v;
@@ -78,24 +78,117 @@ template <typename T> ABPFOR_INLINE T loadu(const uint8_t* p)
     return detail::leToNative(v);
 }
 
-template <typename T> ABPFOR_INLINE void storeu(uint8_t* p, T v)
+template <typename T> static ABPFOR_INLINE void storeu(uint8_t* p, T v)
 {
     static_assert(std::is_unsigned_v<T>);
     v = detail::nativeToLe(v);
     std::memcpy(p, &v, sizeof(T));
 }
 
+// Exact-width little-endian load/store of `nbytes` (1 <= nbytes <= sizeof(T)).
+// Never reads or writes past `p + nbytes`, eliminating slack/over-write hazards
+// on variable-width constant blocks (kSpecial), with zero runtime memcpy calls.
+template <typename T> static ABPFOR_INLINE T loadLeBytes(const uint8_t* p, unsigned nbytes)
+{
+    static_assert(std::is_unsigned_v<T>);
+    if constexpr (sizeof(T) == 4)
+    {
+        switch (nbytes)
+        {
+            case 1: return static_cast<T>(p[0]);
+            case 2: return static_cast<T>(loadu<uint16_t>(p));
+            case 3: return static_cast<T>(loadu<uint16_t>(p)) | (static_cast<T>(p[2]) << 16);
+            default: return loadu<uint32_t>(p);
+        }
+    }
+    else
+    {
+        switch (nbytes)
+        {
+            case 1: return static_cast<T>(p[0]);
+            case 2: return static_cast<T>(loadu<uint16_t>(p));
+            case 3: return static_cast<T>(loadu<uint16_t>(p)) | (static_cast<T>(p[2]) << 16);
+            case 4: return static_cast<T>(loadu<uint32_t>(p));
+            case 5: return static_cast<T>(loadu<uint32_t>(p)) | (static_cast<T>(p[4]) << 32);
+            case 6: return static_cast<T>(loadu<uint32_t>(p)) | (static_cast<T>(loadu<uint16_t>(p + 4)) << 32);
+            case 7:
+                return static_cast<T>(loadu<uint32_t>(p)) | (static_cast<T>(loadu<uint16_t>(p + 4)) << 32)
+                       | (static_cast<T>(p[6]) << 48);
+            default: return loadu<uint64_t>(p);
+        }
+    }
+}
+
+template <typename T> static ABPFOR_INLINE void storeLeBytes(uint8_t* p, T v, unsigned nbytes)
+{
+    static_assert(std::is_unsigned_v<T>);
+    if constexpr (sizeof(T) == 4)
+    {
+        switch (nbytes)
+        {
+            case 1:
+                p[0] = static_cast<uint8_t>(v);
+                return;
+            case 2:
+                storeu<uint16_t>(p, static_cast<uint16_t>(v));
+                return;
+            case 3:
+                storeu<uint16_t>(p, static_cast<uint16_t>(v));
+                p[2] = static_cast<uint8_t>(v >> 16);
+                return;
+            default:
+                storeu<uint32_t>(p, static_cast<uint32_t>(v));
+                return;
+        }
+    }
+    else
+    {
+        switch (nbytes)
+        {
+            case 1:
+                p[0] = static_cast<uint8_t>(v);
+                return;
+            case 2:
+                storeu<uint16_t>(p, static_cast<uint16_t>(v));
+                return;
+            case 3:
+                storeu<uint16_t>(p, static_cast<uint16_t>(v));
+                p[2] = static_cast<uint8_t>(v >> 16);
+                return;
+            case 4:
+                storeu<uint32_t>(p, static_cast<uint32_t>(v));
+                return;
+            case 5:
+                storeu<uint32_t>(p, static_cast<uint32_t>(v));
+                p[4] = static_cast<uint8_t>(v >> 32);
+                return;
+            case 6:
+                storeu<uint32_t>(p, static_cast<uint32_t>(v));
+                storeu<uint16_t>(p + 4, static_cast<uint16_t>(v >> 32));
+                return;
+            case 7:
+                storeu<uint32_t>(p, static_cast<uint32_t>(v));
+                storeu<uint16_t>(p + 4, static_cast<uint16_t>(v >> 32));
+                p[6] = static_cast<uint8_t>(v >> 48);
+                return;
+            default:
+                storeu<uint64_t>(p, static_cast<uint64_t>(v));
+                return;
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // divCeil — ceiling division, no overflow for reasonable inputs
 // ---------------------------------------------------------------------------
 
-constexpr unsigned divCeil(unsigned num, unsigned den)
+static constexpr unsigned divCeil(unsigned num, unsigned den)
 {
     return (num + den - 1u) / den;
 }
 
 // Bytes needed to store `count` values of `bits` width each
-constexpr unsigned packedBytes(unsigned count, unsigned bits)
+static constexpr unsigned packedBytes(unsigned count, unsigned bits)
 {
     return divCeil(count * bits, 8u);
 }

@@ -12,7 +12,7 @@
 namespace abpfor
 {
 
-template <typename T> ABPFOR_INLINE void delta(const T* __restrict in, unsigned n, T* __restrict out, T start)
+template <typename T> static ABPFOR_INLINE void delta(const T* __restrict in, unsigned n, T* __restrict out, T start)
 {
     for (unsigned i = 0; i < n; ++i)
     {
@@ -21,7 +21,7 @@ template <typename T> ABPFOR_INLINE void delta(const T* __restrict in, unsigned 
     }
 }
 
-template <typename T> ABPFOR_INLINE void undelta(T* __restrict data, unsigned n, T start)
+template <typename T> static ABPFOR_INLINE void undelta(T* __restrict data, unsigned n, T start)
 {
     for (unsigned i = 0; i < n; ++i)
     {
@@ -32,7 +32,7 @@ template <typename T> ABPFOR_INLINE void undelta(T* __restrict data, unsigned n,
 
 // delta0 / undelta0 — plain delta (no minus-1), for non-decreasing sequences (gaps >= 0).
 
-template <typename T> ABPFOR_INLINE void delta0(const T* __restrict in, unsigned n, T* __restrict out, T start)
+template <typename T> static ABPFOR_INLINE void delta0(const T* __restrict in, unsigned n, T* __restrict out, T start)
 {
     for (unsigned i = 0; i < n; ++i)
     {
@@ -41,7 +41,7 @@ template <typename T> ABPFOR_INLINE void delta0(const T* __restrict in, unsigned
     }
 }
 
-template <typename T> ABPFOR_INLINE void undelta0(T* __restrict data, unsigned n, T& carry)
+template <typename T> static ABPFOR_INLINE void undelta0(T* __restrict data, unsigned n, T& carry)
 {
     for (unsigned i = 0; i < n; ++i)
     {

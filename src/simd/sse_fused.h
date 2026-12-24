@@ -14,7 +14,11 @@
 
 #include <immintrin.h>
 
-namespace abpfor
+#ifndef ABPFOR_SIMD_NS
+#define ABPFOR_SIMD_NS abpfor
+#endif
+
+namespace ABPFOR_SIMD_NS
 {
 
 // ---------------------------------------------------------------------------
@@ -269,6 +273,7 @@ ABPFOR_INLINE void fusedDecodeI4_impl(const uint8_t* in, uint32_t* out, uint32_t
 template <bool Delta, bool Patch, bool MinusOne>
 using FusedI4Fn = void (*)(const uint8_t*, uint32_t*, uint32_t&, const uint64_t*, const uint32_t*);
 
+#ifndef ABPFOR_NO_INLINE_TABLES
 namespace detail
 {
 
@@ -311,6 +316,6 @@ inline void fusedDecodeI4(const uint8_t* in, uint32_t* out, unsigned b, uint32_t
 {
     detail::FusedI4Table<Delta, Patch, MinusOne>::table[b](in, out, carry, bitmap, residuals);
 }
+#endif
 
-
-} // namespace abpfor
+} // namespace ABPFOR_SIMD_NS

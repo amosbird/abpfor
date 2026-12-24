@@ -15,7 +15,6 @@
 #include "delta.h"
 #include "pack.h"
 
-#include <algorithm>
 #include <cstring>
 
 namespace abpfor
@@ -47,13 +46,14 @@ constexpr uint8_t kRaw = 63;    // type=11 b=63: uncompressed raw data
 // ---------------------------------------------------------------------------
 // `n` must be <= 256: the outlier path below uses fixed 256-element scratch
 // arrays.
-// Forward declarations (delta variants call the non-delta overloads)
-template <typename T> size_t encodeBlock(const T* in, unsigned n, uint8_t* out);
-template <typename T> size_t decodeBlock(const uint8_t* in, unsigned n, T* out);
+// Forward declarations (internal linkage so each ISA TU gets its own ISA-tuned copy)
+template <typename T> static size_t encodeBlock(const T* in, unsigned n, uint8_t* out);
+template <typename T> static size_t decodeBlock(const uint8_t* in, unsigned n, T* out);
 
 // Returns bytes written.  Delta variant: pass `start` to pre-apply delta.
 
-template <typename T, unsigned MaxN = 256> size_t encodeBlockDelta1(const T* in, unsigned n, uint8_t* out, T start)
+template <typename T, unsigned MaxN = 256>
+static size_t encodeBlockDelta1(const T* in, unsigned n, uint8_t* out, T start)
 {
     T tmp[MaxN];
     delta(in, n, tmp, start);
@@ -61,14 +61,15 @@ template <typename T, unsigned MaxN = 256> size_t encodeBlockDelta1(const T* in,
 }
 
 // shortcut: delta0 variant — same as delta1 but uses delta0 (no -1)
-template <typename T, unsigned MaxN = 256> size_t encodeBlockDelta0(const T* in, unsigned n, uint8_t* out, T start)
+template <typename T, unsigned MaxN = 256>
+static size_t encodeBlockDelta0(const T* in, unsigned n, uint8_t* out, T start)
 {
     T tmp[MaxN];
     delta0(in, n, tmp, start);
     return encodeBlock(tmp, n, out);
 }
 
-template <typename T> size_t encodeBlock(const T* in, unsigned n, uint8_t* out)
+template <typename T> static size_t encodeBlock(const T* in, unsigned n, uint8_t* out)
 {
     static_assert(std::is_same_v<T, uint32_t> || std::is_same_v<T, uint64_t>);
     constexpr unsigned W = kMaxBits<T>;
@@ -103,11 +104,9 @@ template <typename T> size_t encodeBlock(const T* in, unsigned n, uint8_t* out)
         else
         {
             *op++ = hdr::kSpecial | static_cast<uint8_t>(b);
-            if constexpr (std::is_same_v<T, uint32_t>)
-                storeu<uint32_t>(op, in[0]);
-            else
-                storeu<uint64_t>(op, in[0]);
-            op += (b + 7u) >> 3;
+            unsigned vb = (b + 7u) >> 3;
+            storeLeBytes<T>(op, in[0], vb);
+            op += vb;
         }
         return static_cast<size_t>(op - out);
     }
@@ -115,36 +114,6 @@ template <typename T> size_t encodeBlock(const T* in, unsigned n, uint8_t* out)
     // General path: full cost model
     unsigned pbx;
     unsigned b = optimalWidth(in, n, &pbx, maxBits);
-
-    // --- All zeros ---
-    if (b == 0 && pbx == 0)
-    {
-        *op++ = hdr::kSpecial | hdr::kAllZero;
-        return static_cast<size_t>(op - out);
-    }
-
-    // --- Constant ---
-    if (pbx == W + 2)
-    {
-        if (b >= hdr::kRaw)
-        {
-            *op++ = hdr::kSpecial | hdr::kRaw;
-            // shortcut: kRaw uses native-endian memcpy; not portable across endiannesses
-            std::memcpy(op, in, n * sizeof(T));
-            op += n * sizeof(T);
-        }
-        else
-        {
-            *op++ = hdr::kSpecial | static_cast<uint8_t>(b);
-            // shortcut: always write 4/8 bytes (safe, buffer has room), advance by needed
-            if constexpr (std::is_same_v<T, uint32_t>)
-                storeu<uint32_t>(op, in[0]);
-            else
-                storeu<uint64_t>(op, in[0]);
-            op += (b + 7u) >> 3;
-        }
-        return static_cast<size_t>(op - out);
-    }
 
     // --- Bitpack only (no outliers) ---
     if (pbx == 0) [[likely]]
@@ -232,7 +201,8 @@ template <typename T> size_t encodeBlock(const T* in, unsigned n, uint8_t* out)
 
 // --- Slow path: bitmap and sparse outlier decoding (NOINLINE to keep
 //     register/stack pressure out of the fast path) ---
-template <typename T> size_t decodeBlockOutliers(const uint8_t* in, unsigned n, T* out, uint8_t type, unsigned b)
+template <typename T>
+static size_t decodeBlockOutliers(const uint8_t* in, unsigned n, T* out, uint8_t type, unsigned b)
 {
     const uint8_t* ip = in + 1; // skip header byte already parsed by caller
 
@@ -244,12 +214,12 @@ template <typename T> size_t decodeBlockOutliers(const uint8_t* in, unsigned n, 
         const uint8_t* bitmap = ip;
         ip += bitmapBytes;
 
-        // Count outliers via 64-bit popcount (faster than byte-by-byte)
+        // Count outliers via unaligned-safe 64-bit popcount
         unsigned oc = 0;
         {
-            const uint64_t* bmp64 = reinterpret_cast<const uint64_t*>(bitmap);
             unsigned words = bitmapBytes / 8;
-            for (unsigned i = 0; i < words; ++i) oc += static_cast<unsigned>(__builtin_popcountll(bmp64[i]));
+            for (unsigned i = 0; i < words; ++i)
+                oc += static_cast<unsigned>(__builtin_popcountll(loadu<uint64_t>(bitmap + i * 8)));
             // Handle remaining bytes
             for (unsigned i = words * 8; i < bitmapBytes; ++i)
                 oc += static_cast<unsigned>(__builtin_popcount(bitmap[i]));
@@ -311,18 +281,31 @@ template <typename T> size_t decodeBlockOutliers(const uint8_t* in, unsigned n, 
         // Unpack base values first (hot in L1 for merge)
         ip = unpack(ip, n, out, b);
 
-        // Unpack residuals via dispatch table, then merge at positions
+        // Unpack residuals and merge at positions.
         if (pb > 0 && oc > 0)
         {
-            // shortcut: fused extract — loadU64 per element, avoids dispatch table
-            // overhead for small oc. Safe: base data follows residuals in buffer.
-            T pmask = (pb >= sizeof(T) * 8) ? ~T(0) : ((T(1) << pb) - 1);
-            for (unsigned i = 0; i < oc; ++i)
+            const unsigned baseBytes = packedBytes(n, b);
+            // Fast fused 64-bit load only when:
+            //   1. `pb <= 57u` (worst-case bit_off == 7, 7 + 57 == 64 fits in one uint64_t;
+            //      for uint64_t with pb >= 58, a single 64-bit load truncates top bits!), and
+            //   2. `baseBytes >= 5u` (so baseBytes + kUnpackSlack (3) >= 8 bytes readable past last residual byte).
+            if (pb <= 57u && baseBytes >= 5u)
             {
-                unsigned bitpos = i * pb;
-                uint64_t w = detail::bitops::loadU64Fast(resPtr + (bitpos >> 3));
-                T residual = static_cast<T>(w >> (bitpos & 7)) & pmask;
-                out[positions[i]] |= residual << b;
+                T pmask = (pb >= sizeof(T) * 8) ? ~T(0) : ((T(1) << pb) - 1);
+                for (unsigned i = 0; i < oc; ++i)
+                {
+                    unsigned bitpos = i * pb;
+                    uint64_t w = loadu<uint64_t>(resPtr + (bitpos >> 3));
+                    T residual = static_cast<T>(w >> (bitpos & 7)) & pmask;
+                    out[positions[i]] |= residual << b;
+                }
+            }
+            else
+            {
+                T residuals[256];
+                unpack(resPtr, oc, residuals, pb);
+                for (unsigned i = 0; i < oc; ++i)
+                    out[positions[i]] |= residuals[i] << b;
             }
         }
 
@@ -335,7 +318,7 @@ template <typename T> size_t decodeBlockOutliers(const uint8_t* in, unsigned n, 
 // --- Fast path entry point: parse header, handle common cases inline,
 //     tail-call to decodeBlockOutliers for outlier paths ---
 
-template <typename T> size_t decodeBlockDelta1(const uint8_t* in, unsigned n, T* out, T start)
+template <typename T> static size_t decodeBlockDelta1(const uint8_t* in, unsigned n, T* out, T start)
 {
     // Peek at header to handle all-zeros and constant cases without
     // the separate undelta pass (these are hot paths for sorted data).
@@ -367,8 +350,8 @@ template <typename T> size_t decodeBlockDelta1(const uint8_t* in, unsigned n, T*
     // constant, so it falls through to decodeBlock below (memcpy + undelta).
     if (type == hdr::kSpecial && b != hdr::kAllZero && b != hdr::kRaw)
     {
-        T val = loadu<T>(reinterpret_cast<const uint8_t*>(in + 1)) & mask<T>(b); // reads LE
         unsigned valBytes = (b + 7u) >> 3;
+        T val = loadLeBytes<T>(in + 1, valBytes) & mask<T>(b);
         T inc = val + 1;
         for (unsigned i = 0; i < n; ++i) out[i] = start + inc * T(i + 1);
         return 1 + valBytes;
@@ -382,14 +365,14 @@ template <typename T> size_t decodeBlockDelta1(const uint8_t* in, unsigned n, T*
 }
 
 // shortcut: delta0 variant — unpack then undelta0 (no fused path, no +1)
-template <typename T> size_t decodeBlockDelta0(const uint8_t* in, unsigned n, T* out, T& carry)
+template <typename T> static size_t decodeBlockDelta0(const uint8_t* in, unsigned n, T* out, T& carry)
 {
     size_t consumed = decodeBlock(in, n, out);
     undelta0(out, n, carry);
     return consumed;
 }
 
-template <typename T> size_t decodeBlock(const uint8_t* in, unsigned n, T* out)
+template <typename T> static size_t decodeBlock(const uint8_t* in, unsigned n, T* out)
 {
     static_assert(std::is_same_v<T, uint32_t> || std::is_same_v<T, uint64_t>);
 
@@ -425,14 +408,10 @@ template <typename T> size_t decodeBlock(const uint8_t* in, unsigned n, T* out)
 
         // Constant: b = bitwidth of repeated value, ceil(b/8) value bytes follow
         {
-            // shortcut: always load full T (safe, buffer has padding), advance by needed; reads LE via loadu
-            T val;
-            if constexpr (std::is_same_v<T, uint32_t>)
-                val = loadu<uint32_t>(ip) & mask<T>(b);
-            else
-                val = loadu<uint64_t>(ip) & mask<T>(b);
-            ip += (b + 7u) >> 3;
-            std::fill_n(out, n, val);
+            unsigned valBytes = (b + 7u) >> 3;
+            T val = loadLeBytes<T>(ip, valBytes) & mask<T>(b);
+            ip += valBytes;
+            for (unsigned i = 0; i < n; ++i) out[i] = val;
             return static_cast<size_t>(ip - in);
         }
     }

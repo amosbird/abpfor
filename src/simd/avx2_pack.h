@@ -7,12 +7,15 @@
 // bit offset g*B within each 32-bit lane of a 256-bit stripe.
 
 #include "../core/bits.h"
-#include "sse_pack.h"
 
 #include <cstring>
 #include <immintrin.h>
 
-namespace abpfor
+#ifndef ABPFOR_SIMD_NS
+#define ABPFOR_SIMD_NS abpfor
+#endif
+
+namespace ABPFOR_SIMD_NS
 {
 
 // ---------------------------------------------------------------------------
@@ -172,6 +175,7 @@ template <unsigned B> ABPFOR_INLINE uint8_t* packI8_impl(const uint32_t* in, uin
 using UnpackI8Fn = const uint8_t* (*)(const uint8_t*, uint32_t*);
 using PackI8Fn = uint8_t* (*)(const uint32_t*, uint8_t*);
 
+#ifndef ABPFOR_NO_INLINE_TABLES
 namespace detail
 {
 
@@ -195,9 +199,6 @@ inline const PackI8Fn kPackI8Table[33] = {
 
 } // namespace detail
 
-// AVX2 is a hard compile-time baseline (the whole library is built with -mavx2,
-// so no branch here could produce a non-AVX2 code path anyway).
-//
 // UB: b must be <= 32. Larger values index past the end of the dispatch table.
 // The caller owns input validation; decoding an untrusted byte stream without
 // first checking the header's bit-width field is undefined behaviour.
@@ -211,5 +212,6 @@ inline uint8_t* packI8(const uint32_t* in, uint8_t* out, unsigned b)
 {
     return detail::kPackI8Table[b](in, out);
 }
+#endif
 
-} // namespace abpfor
+} // namespace ABPFOR_SIMD_NS

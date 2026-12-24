@@ -43,7 +43,9 @@
 //   * The compressed format is little-endian and is not portable across builds
 //     with different block sizes.
 //
-// x86-64 requires AVX2 (compile-time baseline, not runtime-detected).
+// Runtime ISA dispatch: all target-architecture backends (x86-64: AVX2, SSE4.2,
+// scalar; AArch64: NEON, scalar) are compiled independently of the build host
+// and the best CPU-supported backend is selected once at runtime.
 //
 // RETURN VALUES — every encode/decode returns the number of bytes written
 // (encode) or consumed (decode) as a `size_t`, and all of them are
@@ -61,6 +63,16 @@
 
 #include <cstddef>
 #include <cstdint>
+
+namespace abpfor {
+
+/// Minimum readable trailing padding bytes required after compressed input for decode.
+inline constexpr size_t kUnpackSlack = 3;
+
+/// Name of the ISA backend selected at runtime ("avx2", "sse42", "neon", or "scalar").
+[[nodiscard]] const char* activeBackendName() noexcept;
+
+} // namespace abpfor
 
 namespace abpfor::b128 {
 

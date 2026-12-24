@@ -23,78 +23,47 @@ namespace abpfor::detail::bitops
 // updating both.
 inline constexpr unsigned kUnpackSlack = 3;
 
-#if defined(__i386__) || defined(__x86_64__)
-// x86 (always LE): may_alias direct access
-using U64Alias = uint64_t __attribute__((__may_alias__));
-using U32Alias = uint32_t __attribute__((__may_alias__));
-using U16Alias = uint16_t __attribute__((__may_alias__));
-
-inline uint64_t loadU64Fast(const unsigned char* in)
-{
-    return *reinterpret_cast<const U64Alias*>(in);
-}
-inline void storeU64Fast(unsigned char* out, uint64_t v)
-{
-    *reinterpret_cast<U64Alias*>(out) = v;
-}
-inline uint32_t loadU32Fast(const unsigned char* in)
-{
-    return *reinterpret_cast<const U32Alias*>(in);
-}
-inline void storeU32Fast(unsigned char* out, uint32_t v)
-{
-    *reinterpret_cast<U32Alias*>(out) = v;
-}
-inline uint16_t loadU16Fast(const unsigned char* in)
-{
-    return *reinterpret_cast<const U16Alias*>(in);
-}
-inline void storeU16Fast(unsigned char* out, uint16_t v)
-{
-    *reinterpret_cast<U16Alias*>(out) = v;
-}
-#else
-// Portable: memcpy + endian conversion
-inline uint64_t loadU64Fast(const unsigned char* in)
+// Unaligned little-endian load/store via std::memcpy: compiles to a single mov
+// on x86-64 / AArch64 with zero strict-aliasing or alignment UB under UBSan.
+static ABPFOR_INLINE uint64_t loadU64Fast(const unsigned char* in)
 {
     return detail::loadU64(in);
 }
-inline void storeU64Fast(unsigned char* out, uint64_t v)
+static ABPFOR_INLINE void storeU64Fast(unsigned char* out, uint64_t v)
 {
     detail::storeU64(out, v);
 }
-inline uint32_t loadU32Fast(const unsigned char* in)
+static ABPFOR_INLINE uint32_t loadU32Fast(const unsigned char* in)
 {
     return detail::loadU32(in);
 }
-inline void storeU32Fast(unsigned char* out, uint32_t v)
+static ABPFOR_INLINE void storeU32Fast(unsigned char* out, uint32_t v)
 {
     detail::storeU32(out, v);
 }
-inline uint16_t loadU16Fast(const unsigned char* in)
+static ABPFOR_INLINE uint16_t loadU16Fast(const unsigned char* in)
 {
     return detail::loadU16(in);
 }
-inline void storeU16Fast(unsigned char* out, uint16_t v)
+static ABPFOR_INLINE void storeU16Fast(unsigned char* out, uint16_t v)
 {
     detail::storeU16(out, v);
 }
-#endif
 
-constexpr unsigned gcd_u32(unsigned a, unsigned b)
+static constexpr unsigned gcd_u32(unsigned a, unsigned b)
 {
     return b == 0u ? a : gcd_u32(b, a % b);
 }
-constexpr unsigned word_count_for(unsigned b, unsigned n)
+static constexpr unsigned word_count_for(unsigned b, unsigned n)
 {
     return (n * b + 63u) / 64u;
 }
-constexpr unsigned max_words_for_block()
+static constexpr unsigned max_words_for_block()
 {
     return 32u;
 }
 
-constexpr unsigned choose_block_size(unsigned b, unsigned n)
+static constexpr unsigned choose_block_size(unsigned b, unsigned n)
 {
     if (n == 0u) return 0u;
     const unsigned g = gcd_u32(64u, b);

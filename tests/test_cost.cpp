@@ -73,7 +73,7 @@ static void test_constant()
     unsigned pbx;
     unsigned b = abpfor::optimalWidth<uint32_t>(data, 128, &pbx);
     CHECK(b == 6, "baseBits=%u", b); // bitwidth(42) = 6
-    CHECK(pbx == 32 + 2, "pbx=%u (expected constant=%u)", pbx, 32 + 2);
+    CHECK(pbx == 32u + 2u, "pbx=%u (expected constant=%u)", pbx, 32u + 2u);
 }
 
 // --- No outliers ---

@@ -72,7 +72,7 @@ static unsigned costSweep(const unsigned* cnt, unsigned n, unsigned maxBits, uns
 // ---------------------------------------------------------------------------
 // Returns baseBits, writes exception encoding to *pbx.
 
-template <typename T> ABPFOR_NOINLINE unsigned optimalWidth(const T* in, unsigned n, unsigned* pbx)
+template <typename T> static ABPFOR_NOINLINE unsigned optimalWidth(const T* in, unsigned n, unsigned* pbx)
 {
     static_assert(std::is_same_v<T, uint32_t> || std::is_same_v<T, uint64_t>);
     constexpr unsigned W = kMaxBits<T>;
@@ -142,7 +142,8 @@ template <typename T> ABPFOR_NOINLINE unsigned optimalWidth(const T* in, unsigne
 }
 
 // Overload: skip Phase 1 when caller already computed maxBits
-template <typename T> ABPFOR_NOINLINE unsigned optimalWidth(const T* in, unsigned n, unsigned* pbx, unsigned maxBits)
+template <typename T>
+static ABPFOR_NOINLINE unsigned optimalWidth(const T* in, unsigned n, unsigned* pbx, unsigned maxBits)
 {
     static_assert(std::is_same_v<T, uint32_t> || std::is_same_v<T, uint64_t>);
     constexpr unsigned W = kMaxBits<T>;

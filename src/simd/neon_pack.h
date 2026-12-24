@@ -8,7 +8,11 @@
 #include <arm_neon.h>
 #include <cstring>
 
-namespace abpfor
+#ifndef ABPFOR_SIMD_NS
+#define ABPFOR_SIMD_NS abpfor
+#endif
+
+namespace ABPFOR_SIMD_NS
 {
 
 // ---------------------------------------------------------------------------
@@ -27,16 +31,26 @@ template <unsigned B> ABPFOR_INLINE uint32x4_t neonMask()
 // NeonUnpackGroup — extract group G's 4 values from the stripe array.
 // ---------------------------------------------------------------------------
 
+static ABPFOR_INLINE uint32x4_t neonLoadU32x4Unaligned(const uint8_t* p)
+{
+    return vreinterpretq_u32_u8(vld1q_u8(p));
+}
+
+static ABPFOR_INLINE void neonStoreU32x4Unaligned(uint8_t* p, uint32x4_t v)
+{
+    vst1q_u8(p, vreinterpretq_u8_u32(v));
+}
+
 template <unsigned B, unsigned G, unsigned MaxG, int LoadedIdx> struct NeonUnpackGroup
 {
-    static ABPFOR_INLINE void run(const uint32x4_t*& ip, uint32x4_t& iv, uint32_t* out, const uint32x4_t& vmask)
+    static ABPFOR_INLINE void run(const uint8_t* ip, uint32x4_t& iv, uint32_t* out, const uint32x4_t& vmask)
     {
         constexpr unsigned bitOffset = G * B;
         constexpr int stripeIdx = static_cast<int>(bitOffset / 32u);
         constexpr unsigned shift = bitOffset % 32u;
         constexpr bool spans = (shift + B > 32u) && (B < 32u);
 
-        if constexpr (stripeIdx > LoadedIdx) iv = vld1q_u32(reinterpret_cast<const uint32_t*>(ip + stripeIdx));
+        if constexpr (stripeIdx > LoadedIdx) iv = neonLoadU32x4Unaligned(ip + stripeIdx * 16);
 
         uint32x4_t ov;
         if constexpr (shift == 0)
@@ -46,7 +60,7 @@ template <unsigned B, unsigned G, unsigned MaxG, int LoadedIdx> struct NeonUnpac
 
         if constexpr (spans)
         {
-            uint32x4_t next = vld1q_u32(reinterpret_cast<const uint32_t*>(ip + stripeIdx + 1));
+            uint32x4_t next = neonLoadU32x4Unaligned(ip + (stripeIdx + 1) * 16);
             iv = next;
             constexpr unsigned lo = 32u - shift;
             ov = vorrq_u32(ov, vshlq_n_u32(next, lo));
@@ -66,7 +80,7 @@ template <unsigned B, unsigned G, unsigned MaxG, int LoadedIdx> struct NeonUnpac
 
 template <unsigned B, unsigned MaxG, int LoadedIdx> struct NeonUnpackGroup<B, MaxG, MaxG, LoadedIdx>
 {
-    static ABPFOR_INLINE void run(const uint32x4_t*&, uint32x4_t&, uint32_t*, const uint32x4_t&) {}
+    static ABPFOR_INLINE void run(const uint8_t*, uint32x4_t&, uint32_t*, const uint32x4_t&) {}
 };
 
 // ---------------------------------------------------------------------------
@@ -87,11 +101,10 @@ template <unsigned B> ABPFOR_INLINE const uint8_t* unpackI4_impl(const uint8_t* 
     }
     else
     {
-        const uint32x4_t* ip = reinterpret_cast<const uint32x4_t*>(in);
         uint32x4_t iv = vdupq_n_u32(0);
         const uint32x4_t vmask = neonMask<B>();
 
-        NeonUnpackGroup<B, 0, 32, -1>::run(ip, iv, out, vmask);
+        NeonUnpackGroup<B, 0, 32, -1>::run(in, iv, out, vmask);
 
         return in + packedBytes(128, B);
     }
@@ -170,6 +183,7 @@ template <unsigned B> ABPFOR_INLINE uint8_t* packI4_impl(const uint32_t* in, uin
 using UnpackI4Fn = const uint8_t* (*)(const uint8_t*, uint32_t*);
 using PackI4Fn = uint8_t* (*)(const uint32_t*, uint8_t*);
 
+#ifndef ABPFOR_NO_INLINE_TABLES
 namespace detail
 {
 
@@ -207,6 +221,7 @@ inline uint8_t* packI4(const uint32_t* in, uint8_t* out, unsigned b)
 {
     return detail::kPackI4Table[b](in, out);
 }
+#endif
 
 // ===========================================================================
 // Interleave8 — 256 elements, 8-lane (two uint32x4_t per stripe)
@@ -220,7 +235,7 @@ inline uint8_t* packI4(const uint32_t* in, uint8_t* out, unsigned b)
 
 template <unsigned B, unsigned G, unsigned MaxG, int LoadedIdx> struct NeonUnpackGroup8
 {
-    static ABPFOR_INLINE void run(const uint32_t*& ip, uint32x4_t& ivLo, uint32x4_t& ivHi, uint32_t* out,
+    static ABPFOR_INLINE void run(const uint8_t* ip, uint32x4_t& ivLo, uint32x4_t& ivHi, uint32_t* out,
                                   const uint32x4_t& vmask)
     {
         constexpr unsigned bitOffset = G * B;
@@ -230,9 +245,9 @@ template <unsigned B, unsigned G, unsigned MaxG, int LoadedIdx> struct NeonUnpac
 
         if constexpr (stripeIdx > LoadedIdx)
         {
-            // Each stripe is 8 uint32_t wide (lo 4 + hi 4)
-            ivLo = vld1q_u32(ip + stripeIdx * 8);
-            ivHi = vld1q_u32(ip + stripeIdx * 8 + 4);
+            // Each stripe is 32 bytes (lo 16B + hi 16B)
+            ivLo = neonLoadU32x4Unaligned(ip + stripeIdx * 32);
+            ivHi = neonLoadU32x4Unaligned(ip + stripeIdx * 32 + 16);
         }
 
         uint32x4_t ovLo, ovHi;
@@ -249,8 +264,8 @@ template <unsigned B, unsigned G, unsigned MaxG, int LoadedIdx> struct NeonUnpac
 
         if constexpr (spans)
         {
-            uint32x4_t nextLo = vld1q_u32(ip + (stripeIdx + 1) * 8);
-            uint32x4_t nextHi = vld1q_u32(ip + (stripeIdx + 1) * 8 + 4);
+            uint32x4_t nextLo = neonLoadU32x4Unaligned(ip + (stripeIdx + 1) * 32);
+            uint32x4_t nextHi = neonLoadU32x4Unaligned(ip + (stripeIdx + 1) * 32 + 16);
             ivLo = nextLo;
             ivHi = nextHi;
             constexpr unsigned lo = 32u - shift;
@@ -273,7 +288,7 @@ template <unsigned B, unsigned G, unsigned MaxG, int LoadedIdx> struct NeonUnpac
 
 template <unsigned B, unsigned MaxG, int LoadedIdx> struct NeonUnpackGroup8<B, MaxG, MaxG, LoadedIdx>
 {
-    static ABPFOR_INLINE void run(const uint32_t*&, uint32x4_t&, uint32x4_t&, uint32_t*, const uint32x4_t&) {}
+    static ABPFOR_INLINE void run(const uint8_t*, uint32x4_t&, uint32x4_t&, uint32_t*, const uint32x4_t&) {}
 };
 
 // ---------------------------------------------------------------------------
@@ -294,12 +309,11 @@ template <unsigned B> ABPFOR_INLINE const uint8_t* unpackI8_impl(const uint8_t* 
     }
     else
     {
-        const uint32_t* ip = reinterpret_cast<const uint32_t*>(in);
         uint32x4_t ivLo = vdupq_n_u32(0);
         uint32x4_t ivHi = vdupq_n_u32(0);
         const uint32x4_t vmask = neonMask<B>();
 
-        NeonUnpackGroup8<B, 0, 32, -1>::run(ip, ivLo, ivHi, out, vmask);
+        NeonUnpackGroup8<B, 0, 32, -1>::run(in, ivLo, ivHi, out, vmask);
 
         return in + packedBytes(256, B);
     }
@@ -378,33 +392,15 @@ template <unsigned B> ABPFOR_INLINE uint8_t* packI8_impl(const uint32_t* in, uin
 
         NeonPackGroup8<B, 0, 32>::run(in, stripesLo, stripesHi);
 
-        // Interleave lo/hi into output: each stripe is [lo4, hi4] = 32 bytes
+        // Interleave lo/hi into output: each stripe is [lo4, hi4] = 32 bytes.
+        // For 256 values at width B, totalBytes = 32 * B and numStripes = B.
         unsigned totalBytes = packedBytes(256, B);
         uint8_t* op = out;
         for (unsigned i = 0; i < numStripes; ++i)
         {
-            unsigned remain = totalBytes - i * 32;
-            if (remain >= 32)
-            {
-                vst1q_u32(reinterpret_cast<uint32_t*>(op), stripesLo[i]);
-                vst1q_u32(reinterpret_cast<uint32_t*>(op + 16), stripesHi[i]);
-                op += 32;
-            }
-            else
-            {
-                // Last partial stripe
-                if (remain >= 16)
-                {
-                    vst1q_u32(reinterpret_cast<uint32_t*>(op), stripesLo[i]);
-                    std::memcpy(op + 16, &stripesHi[i], remain - 16);
-                    op += remain;
-                }
-                else
-                {
-                    std::memcpy(op, &stripesLo[i], remain);
-                    op += remain;
-                }
-            }
+            neonStoreU32x4Unaligned(op, stripesLo[i]);
+            neonStoreU32x4Unaligned(op + 16, stripesHi[i]);
+            op += 32;
         }
         return out + totalBytes;
     }
@@ -417,6 +413,7 @@ template <unsigned B> ABPFOR_INLINE uint8_t* packI8_impl(const uint32_t* in, uin
 using UnpackI8Fn = const uint8_t* (*)(const uint8_t*, uint32_t*);
 using PackI8Fn = uint8_t* (*)(const uint32_t*, uint8_t*);
 
+#ifndef ABPFOR_NO_INLINE_TABLES
 namespace detail
 {
 
@@ -449,5 +446,6 @@ inline uint8_t* packI8(const uint32_t* in, uint8_t* out, unsigned b)
 {
     return detail::kPackI8Table[b](in, out);
 }
+#endif
 
-} // namespace abpfor
+} // namespace ABPFOR_SIMD_NS

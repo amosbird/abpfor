@@ -15,11 +15,14 @@
 
 #include "../core/bits.h"
 #include "avx2_pack.h"
-#include "sse_fused.h"
 
 #include <immintrin.h>
 
-namespace abpfor
+#ifndef ABPFOR_SIMD_NS
+#define ABPFOR_SIMD_NS abpfor
+#endif
+
+namespace ABPFOR_SIMD_NS
 {
 
 // ---------------------------------------------------------------------------
@@ -273,6 +276,7 @@ ABPFOR_INLINE void fusedDecodeI8_impl(const uint8_t* in, uint32_t* out, uint32_t
 template <bool Delta, bool Patch, bool MinusOne>
 using FusedI8Fn = void (*)(const uint8_t*, uint32_t*, uint32_t&, const uint64_t*, const uint32_t*);
 
+#ifndef ABPFOR_NO_INLINE_TABLES
 namespace detail
 {
 
@@ -301,8 +305,6 @@ template <bool Delta, bool Patch, bool MinusOne = false> struct FusedI8Table
 
 } // namespace detail
 
-// AVX2 is a hard compile-time baseline; see avx2_pack.h.
-//
 // UB: b must be <= 32. Larger values index past the end of the dispatch table.
 template <bool Delta, bool Patch, bool MinusOne = false>
 inline void fusedDecodeI8(const uint8_t* in, uint32_t* out, unsigned b, uint32_t& carry, const uint64_t* bitmap,
@@ -310,5 +312,6 @@ inline void fusedDecodeI8(const uint8_t* in, uint32_t* out, unsigned b, uint32_t
 {
     detail::FusedI8Table<Delta, Patch, MinusOne>::table[b](in, out, carry, bitmap, residuals);
 }
+#endif
 
-} // namespace abpfor
+} // namespace ABPFOR_SIMD_NS

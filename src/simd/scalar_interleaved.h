@@ -14,7 +14,11 @@
 
 #include <cstring>
 
-namespace abpfor
+#ifndef ABPFOR_SIMD_NS
+#define ABPFOR_SIMD_NS abpfor
+#endif
+
+namespace ABPFOR_SIMD_NS
 {
 
 // ---------------------------------------------------------------------------
@@ -37,17 +41,16 @@ inline const uint8_t* unpackInterleaved(const uint8_t* in, uint32_t* out, unsign
     }
     if (b == 32)
     {
-        detail::copyU32ArrayFromLe(out, in, count);
+        ::abpfor::detail::copyU32ArrayFromLe(out, in, count);
         return in + count * sizeof(uint32_t);
     }
 
-    // shortcut: load all stripe words once with LE conversion; max 32 stripes × Lanes words
-    const uint32_t* raw = reinterpret_cast<const uint32_t*>(in);
+    // Load all stripe words once via unaligned-safe LE load; max 32 stripes * Lanes words
     unsigned totalBits = 32u * b;
     unsigned numStripes = (totalBits + 31u) / 32u;
     unsigned numWords = numStripes * Lanes;
     uint32_t stripes[32 * Lanes];
-    for (unsigned i = 0; i < numWords; ++i) stripes[i] = detail::leToNative(raw[i]);
+    for (unsigned i = 0; i < numWords; ++i) stripes[i] = ::abpfor::loadu<uint32_t>(in + i * 4u);
 
     const uint32_t vmask = (1u << b) - 1u;
 
@@ -75,7 +78,7 @@ template <unsigned Lanes> inline uint8_t* packInterleaved(const uint32_t* in, ui
     if (b == 0) return out;
     if (b == 32)
     {
-        detail::copyU32ArrayToLe(out, in, count);
+        ::abpfor::detail::copyU32ArrayToLe(out, in, count);
         return out + count * sizeof(uint32_t);
     }
 
@@ -104,7 +107,7 @@ template <unsigned Lanes> inline uint8_t* packInterleaved(const uint32_t* in, ui
     }
 
     // Convert stripe words to LE before writing
-    for (unsigned i = 0; i < numWords; ++i) stripeBuf[i] = detail::nativeToLe(stripeBuf[i]);
+    for (unsigned i = 0; i < numWords; ++i) stripeBuf[i] = ::abpfor::detail::nativeToLe(stripeBuf[i]);
 
     unsigned totalBytes = packedBytes(count, b);
     std::memcpy(out, stripeBuf, totalBytes);
@@ -153,7 +156,7 @@ inline void fusedDecodeInterleaved(const uint8_t* in, uint32_t* out, unsigned b,
 
     if (b == 32)
     {
-        detail::copyU32ArrayFromLe(out, in, count);
+        ::abpfor::detail::copyU32ArrayFromLe(out, in, count);
         if constexpr (Delta)
         {
             for (unsigned i = 0; i < count; ++i)
@@ -165,13 +168,12 @@ inline void fusedDecodeInterleaved(const uint8_t* in, uint32_t* out, unsigned b,
         return;
     }
 
-    // General case: unpack then fuse — load stripe words with LE conversion
-    const uint32_t* raw = reinterpret_cast<const uint32_t*>(in);
+    // General case: unpack then fuse — load stripe words via unaligned-safe LE load
     unsigned totalBits = 32u * b;
     unsigned numStripes = (totalBits + 31u) / 32u;
     unsigned numWords = numStripes * Lanes;
     uint32_t stripes[32 * Lanes];
-    for (unsigned i = 0; i < numWords; ++i) stripes[i] = detail::leToNative(raw[i]);
+    for (unsigned i = 0; i < numWords; ++i) stripes[i] = ::abpfor::loadu<uint32_t>(in + i * 4u);
 
     const uint32_t vmask = (1u << b) - 1u;
 
@@ -251,4 +253,4 @@ inline void fusedDecodeI8(const uint8_t* in, uint32_t* out, unsigned b, uint32_t
     detail::fusedDecodeInterleaved<8, Delta, Patch, MinusOne>(in, out, b, carry, bitmap, residuals, 256);
 }
 
-} // namespace abpfor
+} // namespace ABPFOR_SIMD_NS

@@ -137,26 +137,27 @@ cmake --build build -j$(nproc)
 ctest --test-dir build
 ```
 
-Requires C++20, **clang 15+**. AVX2 is the intended target on x86-64.
+Requires C++20, **clang 15+**.
 
-### Building without AVX2
+### Runtime ISA dynamic dispatch
 
-Without AVX2 (x86-64-v1/v2, or any other architecture) the scalar interleaved
-codec is selected instead. It produces byte-identical output and decodes
-AVX2-written streams, at roughly 3-4x the decode cost. To build and test that
-configuration:
+Builds are completely host-independent: `CMakeLists.txt` never probes the build
+machine CPU. All ISA backends supported by the target architecture are compiled
+into `libabpfor.a` using per-file compiler flags (`-msse4.2 -mpopcnt`,
+`-mavx2 -mlzcnt -mpopcnt`, or baseline flags), and the fastest backend
+supported by the running CPU is selected automatically at startup via CPUID /
+OSXSAVE / XGETBV:
 
-```bash
-cmake -B build-scalar -DCMAKE_BUILD_TYPE=Release -DABPFOR_ARCH_FLAGS=
-cmake --build build-scalar -j$(nproc)
-ctest --test-dir build-scalar
-```
+- **x86-64**: `avx2` -> `sse42` -> `scalar`
+- **AArch64 (little-endian)**: `neon` -> `scalar`
+- **Other**: `scalar`
 
-Both configurations must build warning-free and pass. `test_avx2_pack` and
-`test_avx2_fused` are skipped in the scalar build (they include `simd/avx2_*.h`
-directly); the remaining 13 tests exercise whichever kernel was selected
-through the public API, and `test_cross_platform` checks that the scalar and
-SIMD kernels agree byte-for-byte.
+Call `abpfor::activeBackendName` to inspect the selected backend at runtime.
+Every backend produces byte-identical wire output and cross-decodes streams
+produced by any other backend (verified by `test_dispatch`). ISA-specific unit
+tests (`test_sse_*`, `test_avx2_*`, `test_narrowing`) probe CPU capabilities
+from a baseline-compiled `main` wrapper and cleanly skip on CPUs lacking the
+required ISA.
 
 ### Clang only
 

@@ -8,7 +8,11 @@
 
 #include <arm_neon.h>
 
-namespace abpfor
+#ifndef ABPFOR_SIMD_NS
+#define ABPFOR_SIMD_NS abpfor
+#endif
+
+namespace ABPFOR_SIMD_NS
 {
 
 // ---------------------------------------------------------------------------
@@ -36,9 +40,9 @@ ABPFOR_INLINE uint32x4_t neonScatterPatch(unsigned nibble, const uint32_t*& pex,
 // NeonFusedGroup
 // ---------------------------------------------------------------------------
 
-template <unsigned B, unsigned G, unsigned MaxG, int LoadedIdx, bool Delta, bool Patch, bool MinusOne = true> struct NeonFusedGroup
+template <unsigned B, unsigned G, unsigned MaxG, int LoadedIdx, bool Delta, bool Patch, bool MinusOne = false> struct NeonFusedGroup
 {
-    static ABPFOR_INLINE void run(const uint32x4_t*& ip, uint32x4_t& iv, uint32_t* out, const uint32x4_t& vmask,
+    static ABPFOR_INLINE void run(const uint8_t* ip, uint32x4_t& iv, uint32_t* out, const uint32x4_t& vmask,
                                   uint32x4_t& sv, const uint32x4_t& cv, const uint64_t* bitmap, const uint32_t*& pex)
     {
         constexpr unsigned bitOffset = G * B;
@@ -48,7 +52,7 @@ template <unsigned B, unsigned G, unsigned MaxG, int LoadedIdx, bool Delta, bool
 
         // --- Step 1: Extract (identical to NeonUnpackGroup) ---
 
-        if constexpr (stripeIdx > LoadedIdx) iv = vld1q_u32(reinterpret_cast<const uint32_t*>(ip + stripeIdx));
+        if constexpr (stripeIdx > LoadedIdx) iv = neonLoadU32x4Unaligned(ip + stripeIdx * 16);
 
         uint32x4_t ov;
         if constexpr (shift == 0)
@@ -58,7 +62,7 @@ template <unsigned B, unsigned G, unsigned MaxG, int LoadedIdx, bool Delta, bool
 
         if constexpr (spans)
         {
-            uint32x4_t next = vld1q_u32(reinterpret_cast<const uint32_t*>(ip + stripeIdx + 1));
+            uint32x4_t next = neonLoadU32x4Unaligned(ip + (stripeIdx + 1) * 16);
             iv = next;
             constexpr unsigned lo = 32u - shift;
             ov = vorrq_u32(ov, vshlq_n_u32(next, lo));
@@ -117,7 +121,7 @@ template <unsigned B, unsigned G, unsigned MaxG, int LoadedIdx, bool Delta, bool
 template <unsigned B, unsigned MaxG, int LoadedIdx, bool Delta, bool Patch, bool MinusOne>
 struct NeonFusedGroup<B, MaxG, MaxG, LoadedIdx, Delta, Patch, MinusOne>
 {
-    static ABPFOR_INLINE void run(const uint32x4_t*&, uint32x4_t&, uint32_t*, const uint32x4_t&, uint32x4_t&,
+    static ABPFOR_INLINE void run(const uint8_t*, uint32x4_t&, uint32_t*, const uint32x4_t&, uint32x4_t&,
                                   const uint32x4_t&, const uint64_t*, const uint32_t*&)
     {
     }
@@ -127,7 +131,7 @@ struct NeonFusedGroup<B, MaxG, MaxG, LoadedIdx, Delta, Patch, MinusOne>
 // fusedDecodeI4_impl<B, Delta, Patch>
 // ---------------------------------------------------------------------------
 
-template <unsigned B, bool Delta, bool Patch, bool MinusOne = true>
+template <unsigned B, bool Delta, bool Patch, bool MinusOne = false>
 ABPFOR_INLINE void fusedDecodeI4_impl(const uint8_t* in, uint32_t* out, uint32_t& carry, const uint64_t* bitmap,
                                       const uint32_t* residuals)
 {
@@ -196,7 +200,6 @@ ABPFOR_INLINE void fusedDecodeI4_impl(const uint8_t* in, uint32_t* out, uint32_t
     }
 
     // General case
-    const uint32x4_t* ip = reinterpret_cast<const uint32x4_t*>(in);
     uint32x4_t iv = vdupq_n_u32(0);
     const uint32x4_t vmask = neonMask<B>();
 
@@ -206,7 +209,7 @@ ABPFOR_INLINE void fusedDecodeI4_impl(const uint8_t* in, uint32_t* out, uint32_t
 
     const uint32_t* pex = residuals;
 
-    NeonFusedGroup<B, 0, 32, -1, Delta, Patch, MinusOne>::run(ip, iv, out, vmask, sv, cv, bitmap, pex);
+    NeonFusedGroup<B, 0, 32, -1, Delta, Patch, MinusOne>::run(in, iv, out, vmask, sv, cv, bitmap, pex);
 
     if constexpr (Delta) carry = vgetq_lane_u32(sv, 0);
 }
@@ -218,10 +221,11 @@ ABPFOR_INLINE void fusedDecodeI4_impl(const uint8_t* in, uint32_t* out, uint32_t
 template <bool Delta, bool Patch, bool MinusOne>
 using FusedI4Fn = void (*)(const uint8_t*, uint32_t*, uint32_t&, const uint64_t*, const uint32_t*);
 
+#ifndef ABPFOR_NO_INLINE_TABLES
 namespace detail
 {
 
-template <bool Delta, bool Patch, bool MinusOne = true> struct FusedI4Table
+template <bool Delta, bool Patch, bool MinusOne = false> struct FusedI4Table
 {
     static inline const FusedI4Fn<Delta, Patch, MinusOne> table[33] = {
         fusedDecodeI4_impl<0, Delta, Patch, MinusOne>,  fusedDecodeI4_impl<1, Delta, Patch, MinusOne>,
@@ -246,12 +250,13 @@ template <bool Delta, bool Patch, bool MinusOne = true> struct FusedI4Table
 
 } // namespace detail
 
-template <bool Delta, bool Patch, bool MinusOne = true>
+template <bool Delta, bool Patch, bool MinusOne = false>
 inline void fusedDecodeI4(const uint8_t* in, uint32_t* out, unsigned b, uint32_t& carry, const uint64_t* bitmap,
                           const uint32_t* residuals)
 {
     detail::FusedI4Table<Delta, Patch, MinusOne>::table[b](in, out, carry, bitmap, residuals);
 }
+#endif
 
 // ===========================================================================
 // Interleave8 fused decode — 256 elements, 8-lane (two uint32x4_t halves)
@@ -279,9 +284,9 @@ ABPFOR_INLINE uint32x4_t neonScatterPatch8(unsigned nibble, const uint32_t*& pex
 // NeonFusedGroup8
 // ---------------------------------------------------------------------------
 
-template <unsigned B, unsigned G, unsigned MaxG, int LoadedIdx, bool Delta, bool Patch, bool MinusOne = true> struct NeonFusedGroup8
+template <unsigned B, unsigned G, unsigned MaxG, int LoadedIdx, bool Delta, bool Patch, bool MinusOne = false> struct NeonFusedGroup8
 {
-    static ABPFOR_INLINE void run(const uint32_t*& ip, uint32x4_t& ivLo, uint32x4_t& ivHi, uint32_t* out,
+    static ABPFOR_INLINE void run(const uint8_t* ip, uint32x4_t& ivLo, uint32x4_t& ivHi, uint32_t* out,
                                   const uint32x4_t& vmask, uint32x4_t& sv, const uint32x4_t& cv4,
                                   const uint64_t* bitmap, const uint32_t*& pex)
     {
@@ -294,8 +299,8 @@ template <unsigned B, unsigned G, unsigned MaxG, int LoadedIdx, bool Delta, bool
 
         if constexpr (stripeIdx > LoadedIdx)
         {
-            ivLo = vld1q_u32(ip + stripeIdx * 8);
-            ivHi = vld1q_u32(ip + stripeIdx * 8 + 4);
+            ivLo = neonLoadU32x4Unaligned(ip + stripeIdx * 32);
+            ivHi = neonLoadU32x4Unaligned(ip + stripeIdx * 32 + 16);
         }
 
         uint32x4_t ovLo, ovHi;
@@ -312,8 +317,8 @@ template <unsigned B, unsigned G, unsigned MaxG, int LoadedIdx, bool Delta, bool
 
         if constexpr (spans)
         {
-            uint32x4_t nextLo = vld1q_u32(ip + (stripeIdx + 1) * 8);
-            uint32x4_t nextHi = vld1q_u32(ip + (stripeIdx + 1) * 8 + 4);
+            uint32x4_t nextLo = neonLoadU32x4Unaligned(ip + (stripeIdx + 1) * 32);
+            uint32x4_t nextHi = neonLoadU32x4Unaligned(ip + (stripeIdx + 1) * 32 + 16);
             ivLo = nextLo;
             ivHi = nextHi;
             constexpr unsigned lo = 32u - shift;
@@ -378,7 +383,7 @@ template <unsigned B, unsigned G, unsigned MaxG, int LoadedIdx, bool Delta, bool
 template <unsigned B, unsigned MaxG, int LoadedIdx, bool Delta, bool Patch, bool MinusOne>
 struct NeonFusedGroup8<B, MaxG, MaxG, LoadedIdx, Delta, Patch, MinusOne>
 {
-    static ABPFOR_INLINE void run(const uint32_t*&, uint32x4_t&, uint32x4_t&, uint32_t*, const uint32x4_t&, uint32x4_t&,
+    static ABPFOR_INLINE void run(const uint8_t*, uint32x4_t&, uint32x4_t&, uint32_t*, const uint32x4_t&, uint32x4_t&,
                                   const uint32x4_t&, const uint64_t*, const uint32_t*&)
     {
     }
@@ -388,7 +393,7 @@ struct NeonFusedGroup8<B, MaxG, MaxG, LoadedIdx, Delta, Patch, MinusOne>
 // fusedDecodeI8_impl<B, Delta, Patch>
 // ---------------------------------------------------------------------------
 
-template <unsigned B, bool Delta, bool Patch, bool MinusOne = true>
+template <unsigned B, bool Delta, bool Patch, bool MinusOne = false>
 ABPFOR_INLINE void fusedDecodeI8_impl(const uint8_t* in, uint32_t* out, uint32_t& carry, const uint64_t* bitmap,
                                       const uint32_t* residuals)
 {
@@ -457,7 +462,6 @@ ABPFOR_INLINE void fusedDecodeI8_impl(const uint8_t* in, uint32_t* out, uint32_t
     }
 
     // General case
-    const uint32_t* ip = reinterpret_cast<const uint32_t*>(in);
     uint32x4_t ivLo = vdupq_n_u32(0);
     uint32x4_t ivHi = vdupq_n_u32(0);
     const uint32x4_t vmask = neonMask<B>();
@@ -468,7 +472,7 @@ ABPFOR_INLINE void fusedDecodeI8_impl(const uint8_t* in, uint32_t* out, uint32_t
 
     const uint32_t* pex = residuals;
 
-    NeonFusedGroup8<B, 0, 32, -1, Delta, Patch, MinusOne>::run(ip, ivLo, ivHi, out, vmask, sv, cv4, bitmap, pex);
+    NeonFusedGroup8<B, 0, 32, -1, Delta, Patch, MinusOne>::run(in, ivLo, ivHi, out, vmask, sv, cv4, bitmap, pex);
 
     if constexpr (Delta) carry = vgetq_lane_u32(sv, 0);
 }
@@ -480,10 +484,11 @@ ABPFOR_INLINE void fusedDecodeI8_impl(const uint8_t* in, uint32_t* out, uint32_t
 template <bool Delta, bool Patch, bool MinusOne>
 using FusedI8Fn = void (*)(const uint8_t*, uint32_t*, uint32_t&, const uint64_t*, const uint32_t*);
 
+#ifndef ABPFOR_NO_INLINE_TABLES
 namespace detail
 {
 
-template <bool Delta, bool Patch, bool MinusOne = true> struct FusedI8Table
+template <bool Delta, bool Patch, bool MinusOne = false> struct FusedI8Table
 {
     static inline const FusedI8Fn<Delta, Patch, MinusOne> table[33] = {
         fusedDecodeI8_impl<0, Delta, Patch, MinusOne>,  fusedDecodeI8_impl<1, Delta, Patch, MinusOne>,
@@ -508,11 +513,12 @@ template <bool Delta, bool Patch, bool MinusOne = true> struct FusedI8Table
 
 } // namespace detail
 
-template <bool Delta, bool Patch, bool MinusOne = true>
+template <bool Delta, bool Patch, bool MinusOne = false>
 inline void fusedDecodeI8(const uint8_t* in, uint32_t* out, unsigned b, uint32_t& carry, const uint64_t* bitmap,
                           const uint32_t* residuals)
 {
     detail::FusedI8Table<Delta, Patch, MinusOne>::table[b](in, out, carry, bitmap, residuals);
 }
+#endif
 
-} // namespace abpfor
+} // namespace ABPFOR_SIMD_NS

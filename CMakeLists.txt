@@ -25,115 +25,187 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 # ---------------------------------------------------------------------------
-# Compile flags
+# Target architecture (NEVER inspect the build host CPU!)
+# All ISA backends supported by the target architecture are compiled into
+# libabpfor, and the fastest supported backend is selected once at runtime.
 # ---------------------------------------------------------------------------
-# NDEBUG is set unconditionally: this library validates nothing by design (see
-# the UB notes in abpfor.h), so it carries no runtime asserts of its own, and
-# NDEBUG additionally disables any assertions the standard library headers would
-# otherwise compile in.
-set(ABPFOR_FLAGS
-  -O3 -DNDEBUG -g
-  -fstrict-aliasing -ffunction-sections -fdata-sections
-  -fomit-frame-pointer -falign-functions=64
-  -ftree-vectorize -funroll-loops -ffp-contract=off
-  -msse4.2
-)
-
-if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-  list(APPEND ABPFOR_FLAGS -fvectorize)
+string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" ABPFOR_PROC_LOWER)
+set(ABPFOR_IS_X86_64 OFF)
+set(ABPFOR_IS_ARM64 OFF)
+if(ABPFOR_PROC_LOWER MATCHES "^(x86_64|amd64)$")
+  set(ABPFOR_IS_X86_64 ON)
+elseif(ABPFOR_PROC_LOWER MATCHES "^(aarch64|arm64|arm64e)$")
+  if(NOT CMAKE_CXX_BYTE_ORDER STREQUAL "BIG_ENDIAN")
+    set(ABPFOR_IS_ARM64 ON)
+  endif()
 endif()
 
-# Warning set. abpfor is vendored into ClickHouse, so it follows ClickHouse's
-# policy (cmake/warnings.cmake): -Weverything -Wpedantic, then disable only the
-# ones that are noise for this kind of code, each with a reason. Clang only —
-# see README for why GCC is not supported.
-#
-# The codec truncates deliberately all over (packing values into bytes,
-# narrowing bounded block lengths, popcounts), so every such conversion is
-# written as an explicit cast. An implicit narrowing here is a bug, not style,
-# which is why the conversion diagnostics stay on.
+# ---------------------------------------------------------------------------
+# Compile flags (respect CMAKE_BUILD_TYPE and sanitizer flags)
+# ---------------------------------------------------------------------------
+set(ABPFOR_COMMON_FLAGS
+  -fstrict-aliasing
+  -ffunction-sections
+  -fdata-sections
+  -ffp-contract=off
+)
+
+set(ABPFOR_OPT_FLAGS
+  $<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>:-O3>
+  $<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>:-DNDEBUG>
+  $<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>:-falign-functions=64>
+  $<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>:-ftree-vectorize>
+  $<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>:-fvectorize>
+  $<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>:-funroll-loops>
+)
+
+include(CheckCXXCompilerFlag)
+if(ABPFOR_IS_X86_64)
+  check_cxx_compiler_flag("-mbranches-within-32B-boundaries" HAS_BRANCH_BOUNDS)
+  if(HAS_BRANCH_BOUNDS)
+    list(APPEND ABPFOR_OPT_FLAGS $<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>:-mbranches-within-32B-boundaries>)
+  endif()
+endif()
+
+# Warning set: follows ClickHouse's policy (-Weverything -Wpedantic minus noise).
 set(ABPFOR_WARNINGS
   -Weverything -Wpedantic
-  -Wno-c++98-compat                # C++20 library; pre-C++11 compatibility is irrelevant
-  -Wno-c++98-compat-pedantic        # ditto
-  -Wno-pre-c++14-compat             # ditto
-  -Wno-pre-c++17-compat             # ditto
-  -Wno-c++20-compat                 # we target C++20, not older standards
-  -Wno-unsafe-buffer-usage          # too aggressive: this is a bit-packing codec, raw pointer arithmetic is the job
-  -Wno-unused-template              # fires on static templates in headers included by several TUs
-  -Wno-padded                       # padding is a micro-optimisation, not actionable globally
-  -Wno-global-constructors          # the scatter/shuffle lookup tables are constant global data
-  -Wno-used-but-marked-unused       # glibc marks printf unused; only fires at -O3, in the tests
-  -Wno-sign-conversion              # matches ClickHouse, which also leaves this off
+  -Wno-c++98-compat
+  -Wno-c++98-compat-pedantic
+  -Wno-pre-c++14-compat
+  -Wno-pre-c++17-compat
+  -Wno-c++20-compat
+  -Wno-unsafe-buffer-usage
+  -Wno-unused-template
+  -Wno-padded
+  -Wno-global-constructors
+  -Wno-used-but-marked-unused
+  -Wno-sign-conversion
+  -Wno-unknown-warning-option
+  -Wno-lifetime-safety-intra-tu-suggestions
+  -Wno-lifetime-safety-cross-tu-suggestions
+  -Wno-lifetime-safety-permissive
 )
 option(ABPFOR_WERROR "Treat warnings as errors" OFF)
 if(ABPFOR_WERROR)
   list(APPEND ABPFOR_WARNINGS -Werror)
 endif()
 
-include(CheckCXXCompilerFlag)
-check_cxx_compiler_flag("-mbranches-within-32B-boundaries" HAS_BRANCH_BOUNDS)
-if(HAS_BRANCH_BOUNDS)
-  list(APPEND ABPFOR_FLAGS -mbranches-within-32B-boundaries)
-endif()
-
-# Target ISA. AVX2 is the intended baseline on x86-64. Set this to empty to
-# build the scalar interleaved codec instead (correct, ~3-4x slower on decode):
-#
-#   cmake -DABPFOR_ARCH_FLAGS= -DABPFOR_WERROR=ON <src>
-#
-# That configuration is what a consumer targeting x86-64-v1/v2 gets, so it has
-# to keep building and passing the test suite.
-set(ABPFOR_ARCH_FLAGS "-mavx2" CACHE STRING "Target ISA flags (empty = scalar codec)")
-if(NOT ABPFOR_ARCH_FLAGS)
-  list(APPEND ABPFOR_FLAGS -DABPFOR_ALLOW_SCALAR_FALLBACK)
-endif()
-
 # ---------------------------------------------------------------------------
-# Library
+# Library (split into small TUs + multi-ISA dynamic dispatch)
 # ---------------------------------------------------------------------------
-add_library(abpfor STATIC
-  src/pack_dispatch_delta32.cpp
-  src/pack_dispatch_delta64.cpp
+set(ABPFOR_SOURCES
+  # Scalar bitpacking (split by direction and bit-width range)
+  src/pack32_enc.cpp
+  src/pack32_dec.cpp
+  src/pack_delta32.cpp
+  src/pack64_dispatch.cpp
+  src/pack64_enc_1_16.cpp
+  src/pack64_enc_17_32.cpp
+  src/pack64_enc_33_48.cpp
+  src/pack64_enc_49_64.cpp
+  src/pack64_dec_1_32.cpp
+  src/pack64_dec_33_48.cpp
+  src/pack64_dec_49_64.cpp
+  src/pack_delta64_1_32.cpp
+  src/pack_delta64_33_64.cpp
+  # Runtime dispatch + thin public API
+  src/dispatch.cpp
   src/api_b128.cpp
   src/api_b256.cpp
+  # Portable scalar interleaved backend (always compiled)
+  src/isa/scalar_codec.cpp
 )
+
+if(ABPFOR_IS_X86_64)
+  set(ABPFOR_SSE42_SOURCES
+    src/isa/x86_sse42_i4_pack.cpp
+    src/isa/x86_sse42_i4_fused_nopatch.cpp
+    src/isa/x86_sse42_i4_fused_patch.cpp
+    src/isa/x86_sse42_codec.cpp
+  )
+  set(ABPFOR_AVX2_SOURCES
+    src/isa/x86_avx2_i4_pack.cpp
+    src/isa/x86_avx2_i4_fused_nopatch.cpp
+    src/isa/x86_avx2_i4_fused_patch.cpp
+    src/isa/x86_avx2_i8_pack.cpp
+    src/isa/x86_avx2_i8_fused_nopatch.cpp
+    src/isa/x86_avx2_i8_fused_patch.cpp
+    src/isa/x86_avx2_pack32_enc.cpp
+    src/isa/x86_avx2_pack32_dec.cpp
+    src/isa/x86_avx2_pack_delta32.cpp
+    src/isa/x86_avx2_codec.cpp
+  )
+  set_source_files_properties(${ABPFOR_SSE42_SOURCES} PROPERTIES COMPILE_OPTIONS "-msse4.2;-mpopcnt")
+  set_source_files_properties(${ABPFOR_AVX2_SOURCES} PROPERTIES COMPILE_OPTIONS "-mavx2;-mlzcnt;-mpopcnt")
+  list(APPEND ABPFOR_SOURCES ${ABPFOR_SSE42_SOURCES} ${ABPFOR_AVX2_SOURCES})
+elseif(ABPFOR_IS_ARM64)
+  list(APPEND ABPFOR_SOURCES
+    src/isa/arm_neon_i4_pack.cpp
+    src/isa/arm_neon_i4_fused_nopatch.cpp
+    src/isa/arm_neon_i4_fused_patch.cpp
+    src/isa/arm_neon_i8_pack.cpp
+    src/isa/arm_neon_i8_fused_nopatch.cpp
+    src/isa/arm_neon_i8_fused_patch.cpp
+    src/isa/arm_neon_codec.cpp
+  )
+endif()
+
+add_library(abpfor STATIC ${ABPFOR_SOURCES})
 target_include_directories(abpfor PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/include
   ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
-target_compile_options(abpfor PRIVATE ${ABPFOR_FLAGS} ${ABPFOR_WARNINGS} ${ABPFOR_ARCH_FLAGS})
+target_compile_definitions(abpfor PUBLIC
+  ABPFOR_ENABLE_X86_64_ISA=$<BOOL:${ABPFOR_IS_X86_64}>
+  ABPFOR_ENABLE_ARM64_ISA=$<BOOL:${ABPFOR_IS_ARM64}>
+)
+target_compile_options(abpfor PRIVATE ${ABPFOR_COMMON_FLAGS} ${ABPFOR_OPT_FLAGS} ${ABPFOR_WARNINGS})
 
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
-enable_testing()
+option(ABPFOR_BUILD_TESTS "Build abpfor test suite" ON)
+if(ABPFOR_BUILD_TESTS)
+  enable_testing()
 
-function(abpfor_add_test name)
-  add_executable(${name} tests/${name}.cpp)
-  target_link_libraries(${name} PRIVATE abpfor)
-  target_compile_options(${name} PRIVATE ${ABPFOR_FLAGS} ${ABPFOR_WARNINGS} ${ABPFOR_ARCH_FLAGS})
-  add_test(NAME ${name} COMMAND ${name})
-endfunction()
+  function(abpfor_add_test name)
+    add_executable(${name} tests/${name}.cpp)
+    target_link_libraries(${name} PRIVATE abpfor)
+    target_compile_options(${name} PRIVATE ${ABPFOR_COMMON_FLAGS} ${ABPFOR_OPT_FLAGS} ${ABPFOR_WARNINGS} ${ARGN})
+    add_test(NAME ${name} COMMAND ${name})
+  endfunction()
 
-abpfor_add_test(test_bits)
-abpfor_add_test(test_pack)
-abpfor_add_test(test_cost)
-abpfor_add_test(test_roundtrip)
-abpfor_add_test(test_sse_pack)
-abpfor_add_test(test_sse_fused)
-abpfor_add_test(test_api)
-abpfor_add_test(test_comprehensive)
-abpfor_add_test(test_cross_platform)
-abpfor_add_test(test_scalar_fallback)
-abpfor_add_test(test_interleaved64)
-abpfor_add_test(test_delta0)
-abpfor_add_test(test_narrowing)
+  abpfor_add_test(test_bits)
+  abpfor_add_test(test_pack)
+  abpfor_add_test(test_cost)
+  abpfor_add_test(test_roundtrip)
+  abpfor_add_test(test_api)
+  abpfor_add_test(test_comprehensive)
+  abpfor_add_test(test_cross_platform)
+  abpfor_add_test(test_scalar_fallback)
+  abpfor_add_test(test_interleaved64)
+  abpfor_add_test(test_delta0)
+  abpfor_add_test(test_dispatch)
+  abpfor_add_test(test_bugs_regression)
 
-# These two include simd/avx2_*.h directly to unit-test the AVX2 kernels, so
-# they only exist when the build targets AVX2. Everything above goes through the
-# public API and covers whichever kernel arch.h selected.
-if(ABPFOR_ARCH_FLAGS MATCHES "avx2")
-  abpfor_add_test(test_avx2_pack)
-  abpfor_add_test(test_avx2_fused)
+  function(abpfor_add_isa_test name req_macro)
+    add_executable(${name} tests/isa_test_main.cpp tests/${name}.cpp)
+    target_link_libraries(${name} PRIVATE abpfor)
+    target_compile_definitions(${name} PRIVATE ${req_macro}=1)
+    target_compile_options(${name} PRIVATE ${ABPFOR_COMMON_FLAGS} ${ABPFOR_OPT_FLAGS} ${ABPFOR_WARNINGS})
+    set_source_files_properties(tests/${name}.cpp PROPERTIES
+      COMPILE_DEFINITIONS "main=abpfor_run_isa_test"
+      COMPILE_OPTIONS "${ARGN};-Wno-missing-prototypes"
+    )
+    add_test(NAME ${name} COMMAND ${name})
+  endfunction()
+
+  if(ABPFOR_IS_X86_64)
+    abpfor_add_isa_test(test_sse_pack ABPFOR_TEST_REQUIRE_SSE42 -msse4.2 -mpopcnt)
+    abpfor_add_isa_test(test_sse_fused ABPFOR_TEST_REQUIRE_SSE42 -msse4.2 -mpopcnt)
+    abpfor_add_isa_test(test_avx2_pack ABPFOR_TEST_REQUIRE_AVX2 -mavx2 -mlzcnt -mpopcnt)
+    abpfor_add_isa_test(test_avx2_fused ABPFOR_TEST_REQUIRE_AVX2 -mavx2 -mlzcnt -mpopcnt)
+    abpfor_add_isa_test(test_narrowing ABPFOR_TEST_REQUIRE_AVX2 -mavx2 -mlzcnt -mpopcnt)
+  endif()
 endif()

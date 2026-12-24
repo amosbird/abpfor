@@ -32,13 +32,12 @@ namespace scalar_ref {
                 copyU32ArrayFromLe(out, in, count);
                 return in + count * sizeof(uint32_t);
             }
-            const uint32_t* raw = reinterpret_cast<const uint32_t*>(in);
             unsigned totalBits = 32u * b;
             unsigned numStripes = (totalBits + 31u) / 32u;
             unsigned numWords = numStripes * Lanes;
             uint32_t stripes[32 * Lanes];
             for (unsigned i = 0; i < numWords; ++i)
-                stripes[i] = leToNative(raw[i]);
+                stripes[i] = abpfor::loadu<uint32_t>(in + i * 4u);
             const uint32_t vmask = (1u << b) - 1u;
             for (unsigned g = 0; g < 32; ++g) {
                 unsigned bitOff = g * b;
@@ -87,13 +86,12 @@ namespace scalar_ref {
                 }
                 return;
             }
-            const uint32_t* raw2 = reinterpret_cast<const uint32_t*>(in);
             unsigned totalBits2 = 32u * b;
             unsigned numStripes2 = (totalBits2 + 31u) / 32u;
             unsigned numWords2 = numStripes2 * Lanes;
             uint32_t stripes[32 * Lanes];
             for (unsigned i = 0; i < numWords2; ++i)
-                stripes[i] = leToNative(raw2[i]);
+                stripes[i] = abpfor::loadu<uint32_t>(in + i * 4u);
             const uint32_t vmask = (1u << b) - 1u;
             for (unsigned g = 0; g < 32; ++g) {
                 unsigned bitOff = g * b;
