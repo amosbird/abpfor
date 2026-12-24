@@ -40,28 +40,12 @@ namespace abpfor
 
 ABPFOR_INLINE unsigned bitwidth(uint32_t v)
 {
-#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
-    // lzcnt handles v=0 natively (returns 32), no branch needed.
-    // On CPUs without ABM, lzcnt decodes as bsr (rep prefix ignored),
-    // which gives undefined result for v=0 — but v=0 returns 32-32=0
-    // due to the subtraction, matching our semantics.
-    unsigned lz;
-    __asm__("lzcntl %1, %0" : "=r"(lz) : "rm"(v) : "cc");
-    return 32u - lz;
-#else
-    return v ? (32u - static_cast<unsigned>(__builtin_clz(v))) : 0u;
-#endif
+    return 32u - (v ? static_cast<unsigned>(__builtin_clz(v)) : 32u);
 }
 
 ABPFOR_INLINE unsigned bitwidth(uint64_t v)
 {
-#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
-    uint64_t lz;
-    __asm__("lzcntq %1, %0" : "=r"(lz) : "rm"(v) : "cc");
-    return static_cast<unsigned>(64u - lz);
-#else
-    return v ? (64u - static_cast<unsigned>(__builtin_clzll(v))) : 0u;
-#endif
+    return 64u - (v ? static_cast<unsigned>(__builtin_clzll(v)) : 64u);
 }
 
 // ---------------------------------------------------------------------------
