@@ -927,6 +927,18 @@ void testCoverageClosureEdges(const BackendList& backends)
         for (unsigned i = 0; i < 17u; ++i) check(o64[i] == 500ull + i + 1ull, "unpack_delta u64 b=0 ramp");
     }
 
+    // 8e. bits.h: 64-bit packedBytes large-n overflow regression (must not wrap 32-bit unsigned!)
+    {
+        check(abpfor::packedBytes(100000000ull, 64u) == 800000000ull, "packedBytes 100M x 64 no 32-bit overflow");
+        check(abpfor::packedBytes(70000000ull, 63u) == 551250000ull, "packedBytes 70M x 63 no 32-bit overflow");
+        check(abpfor::packedBytes(static_cast<size_t>(0xFFFFFFFFu), 64u) == static_cast<size_t>(0xFFFFFFFFu) * 8ull,
+              "packedBytes UINT32_MAX x 64 exact");
+        check(abpfor::b128::maxCompressedSize<uint64_t>(100000000ull) > 800000000ull,
+              "b128::maxCompressedSize 100M u64");
+        check(abpfor::b256::maxCompressedSize<uint64_t>(100000000ull) > 800000000ull,
+              "b256::maxCompressedSize 100M u64");
+    }
+
     // 8d. block.h: u64 constant tail with b=63 and b=64 (hits b >= hdr::kRaw)
     //     + u32 sparse tail with b=0 (baseBytes=0 < 7) & u32 sparse with b=0, pb=32 (hits pb >= 32)
     {

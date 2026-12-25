@@ -115,7 +115,8 @@ void* soakWorker(void* arg)
     return nullptr;
 }
 
-bool replaySingleFile(abpfor::fuzz::Scratch& sc, const abpfor::fuzz::BackendList& backends, const char* path)
+bool replaySingleFile(abpfor::fuzz::Scratch& sc, const abpfor::fuzz::BackendList& backends, const char* path,
+                      int wireMode = 0, FILE* wireFile = nullptr)
 {
     FILE* f = std::fopen(path, "rb");
     if (f == nullptr)
@@ -137,9 +138,62 @@ bool replaySingleFile(abpfor::fuzz::Scratch& sc, const abpfor::fuzz::BackendList
     const size_t got = std::fread(buf, 1u, sz, f);
     std::fclose(f);
 
-    abpfor::fuzz::runOneStructuredCase(sc, backends, buf, got);
+    abpfor::fuzz::runOneStructuredCase(sc, backends, buf, got, wireMode, wireFile);
     std::free(buf);
     return true;
+}
+
+bool processCorpusWireExchange(const abpfor::fuzz::BackendList& backends, const char* corpusDir,
+                               const char* wirePath, bool isExport)
+{
+    struct dirent** namelist = nullptr;
+    const int nEntries = ::scandir(corpusDir, &namelist, nullptr, ::alphasort);
+    if (nEntries < 0)
+    {
+        std::fprintf(stderr, "scandir failed on %s\n", corpusDir);
+        return false;
+    }
+    FILE* wf = std::fopen(wirePath, isExport ? "wb" : "rb");
+    if (wf == nullptr)
+    {
+        std::fprintf(stderr, "cannot open wire file %s\n", wirePath);
+        for (int i = 0; i < nEntries; ++i) std::free(namelist[i]);
+        std::free(namelist);
+        return false;
+    }
+
+    auto* sc = new abpfor::fuzz::Scratch();
+    uint64_t count = 0;
+    bool ok = true;
+    for (int i = 0; i < nEntries; ++i)
+    {
+        if (ok && namelist[i]->d_name[0] != '.')
+        {
+            char full[1024];
+            std::snprintf(full, sizeof(full), "%s/%s", corpusDir, namelist[i]->d_name);
+            struct stat st{};
+            if (::stat(full, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0)
+            {
+                if (!replaySingleFile(*sc, backends, full, isExport ? 1 : 2, wf))
+                    ok = false;
+                else
+                    ++count;
+            }
+        }
+        std::free(namelist[i]);
+    }
+    std::free(namelist);
+    std::fclose(wf);
+    delete sc;
+
+    if (ok)
+    {
+        std::printf("corpus-wire %s PASS (%s): %llu files <-> %s\n",
+                    isExport ? "EXPORT" : "VERIFY", abpfor::activeBackendName(),
+                    static_cast<unsigned long long>(count), wirePath);
+        std::fflush(stdout);
+    }
+    return ok;
 }
 
 } // namespace
@@ -155,6 +209,10 @@ int main(int argc, char** argv)
     const char* replayFile = nullptr;
     const char* replayDirs[16];
     unsigned replayDirCount = 0u;
+    const char* exportWireDir = nullptr;
+    const char* exportWireOut = nullptr;
+    const char* verifyWireDir = nullptr;
+    const char* verifyWireIn = nullptr;
 
     for (int i = 1; i < argc; ++i)
     {
@@ -175,11 +233,21 @@ int main(int argc, char** argv)
             if (replayDirCount < 16u) replayDirs[replayDirCount++] = argv[++i];
             else ++i;
         }
+        else if (std::strcmp(argv[i], "--export-corpus-wire") == 0 && i + 2 < argc)
+        {
+            exportWireDir = argv[++i];
+            exportWireOut = argv[++i];
+        }
+        else if (std::strcmp(argv[i], "--verify-corpus-wire") == 0 && i + 2 < argc)
+        {
+            verifyWireDir = argv[++i];
+            verifyWireIn = argv[++i];
+        }
         else
         {
             std::fprintf(stderr,
                          "Usage: %s [--exhaustive] [--soak --threads N --seconds S --seed SEED --crash-dir DIR] "
-                         "[--replay-file F] [--replay-dir D]\n",
+                         "[--replay-file F] [--replay-dir D] [--export-corpus-wire DIR OUT] [--verify-corpus-wire DIR IN]\n",
                          argv[0]);
             return 2;
         }
@@ -252,6 +320,16 @@ int main(int argc, char** argv)
                     static_cast<unsigned long long>(count), replayDir);
         std::fflush(stdout);
         delete sc;
+    }
+
+    if (exportWireDir != nullptr && exportWireOut != nullptr)
+    {
+        if (!processCorpusWireExchange(backends, exportWireDir, exportWireOut, true)) return 1;
+    }
+
+    if (verifyWireDir != nullptr && verifyWireIn != nullptr)
+    {
+        if (!processCorpusWireExchange(backends, verifyWireDir, verifyWireIn, false)) return 1;
     }
 
     if (doSoak)

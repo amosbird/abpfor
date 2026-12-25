@@ -179,7 +179,7 @@ template <typename T> static ABPFOR_INLINE void storeLeBytes(uint8_t* p, T v, un
 }
 
 // ---------------------------------------------------------------------------
-// divCeil — ceiling division, no overflow for reasonable inputs
+// divCeil — ceiling division
 // ---------------------------------------------------------------------------
 
 static constexpr unsigned divCeil(unsigned num, unsigned den)
@@ -187,10 +187,11 @@ static constexpr unsigned divCeil(unsigned num, unsigned den)
     return (num + den - 1u) / den;
 }
 
-// Bytes needed to store `count` values of `bits` width each
-static constexpr unsigned packedBytes(unsigned count, unsigned bits)
+// Bytes needed to store `count` values of `bits` width each (64-bit arithmetic
+// avoids 32-bit unsigned overflow for large counts such as n >= 2^26, bits == 64).
+static constexpr size_t packedBytes(size_t count, unsigned bits)
 {
-    return divCeil(count * bits, 8u);
+    return (count * static_cast<size_t>(bits) + 7u) / 8u;
 }
 
 // ---------------------------------------------------------------------------

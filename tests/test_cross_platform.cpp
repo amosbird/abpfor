@@ -58,7 +58,7 @@ namespace scalar_ref {
                     if (spans) stripeBuf[(stripeIdx + 1) * Lanes + lane] |= v >> (32u - shift);
                 }
             }
-            unsigned totalBytes = packedBytes(count, b);
+            size_t totalBytes = packedBytes(count, b);
             std::memcpy(out, stripeBuf, totalBytes);
             return out + totalBytes;
         }

@@ -25,7 +25,7 @@
 namespace abpfor::fuzz
 {
 
-inline constexpr unsigned kMaxStreamN = 1024u;
+inline constexpr unsigned kMaxStreamN = 16384u;
 inline constexpr unsigned kMaxAlignOff = 31u;
 inline constexpr size_t kMaxEncodedBytes =
     abpfor::b128::maxCompressedSize<uint64_t>(kMaxStreamN) + 64u;
@@ -721,6 +721,10 @@ inline void verifyCodecCase(Scratch& sc, const BackendList& backends, unsigned a
         failOracle("encode size exceeded maxCompressedSize", backends.items[0]->name, nullptr,
                    W, BS, apiKind, mode, n, refSz, maxCap);
     }
+    if (inBytes > 0u && std::memcmp(tailIn, input, inBytes) != 0)
+    {
+        failOracle("encode mutated input buffer", backends.items[0]->name, nullptr, W, BS, apiKind, mode, n);
+    }
 
     // Encode with every other backend (from trailing-guarded input) and assert bit-for-bit wire equivalence
     for (unsigned bi = 1u; bi < backends.count; ++bi)
@@ -736,6 +740,10 @@ inline void verifyCodecCase(Scratch& sc, const BackendList& backends, unsigned a
         {
             failOracle("cross-ISA wire bytes mismatch", backends.items[0]->name, backends.items[bi]->name,
                        W, BS, apiKind, mode, n, refSz, altSz);
+        }
+        if (inBytes > 0u && std::memcmp(tailIn, input, inBytes) != 0)
+        {
+            failOracle("encode mutated input buffer", backends.items[bi]->name, nullptr, W, BS, apiKind, mode, n);
         }
     }
 
@@ -758,8 +766,9 @@ inline void verifyCodecCase(Scratch& sc, const BackendList& backends, unsigned a
     T* canaryOut = rawOut + 1;
     canaryOut[n] = kCanary;
 
-    // Independent bit-by-bit wire reference oracle (always runs for n <= 256 and 1/4 sampled for larger streams)
-    if (n <= 256u || (alignOff & 3u) == 0u)
+    // Independent bit-by-bit wire reference oracle (always runs for n <= 256, 1/4 sampled for 257..1024,
+    // and 1/16 sampled for multi-thousand ClickHouse granules to keep throughput high).
+    if (n <= 256u || (n <= 1024u && (alignOff & 3u) == 0u) || (alignOff & 15u) == 0u)
     {
         if (!abpfor::wire_ref::verifyWireMatchesInput<T, BS>(refOut, refSz, apiKind, mode, input, n, start, canaryOut))
         {
@@ -882,6 +891,10 @@ inline void verifyRawBitopsCase(Scratch& sc, unsigned b, unsigned n, const T* va
     {
         failOracle("raw pack active size mismatch", abpfor::activeBackendName(), nullptr,
                    W, 0u, 3u, b, n, static_cast<size_t>(endP - tailP), exactSz);
+    }
+    if (inBytes > 0u && std::memcmp(tailIn, values, inBytes) != 0)
+    {
+        failOracle("raw pack mutated input buffer", abpfor::activeBackendName(), nullptr, W, 0u, 3u, b, n);
     }
     if (exactSz > 0u) std::memcpy(sc.encRef, tailP, exactSz);
 
@@ -1042,8 +1055,152 @@ inline void verifyRawBitopsCase(Scratch& sc, unsigned b, unsigned n, const T* va
     }
 }
 
+// Verify back-to-back concatenated multi-stream cursor stepping (0-byte inter-stream gap),
+// mirroring ClickHouse Map key_blocks storing multiple key posting lists tightly in one arena.
+template <typename T, unsigned BS>
+inline void verifyConcatenatedArenaCase(Scratch& sc, const BackendList& backends, ByteCursor& cur) noexcept
+{
+    constexpr unsigned W = sizeof(T) * 8u;
+    constexpr unsigned kMaxStreams = 10u;
+    const unsigned numStreams = cur.range(2u, kMaxStreams);
+
+    unsigned lens[kMaxStreams];
+    unsigned modes[kMaxStreams];
+    unsigned offsets[kMaxStreams];
+    T starts[kMaxStreams];
+
+    auto* allIn = reinterpret_cast<T*>(sc.inBuf);
+    unsigned totalElems = 0u;
+
+    for (unsigned s = 0u; s < numStreams; ++s)
+    {
+        const unsigned remain = kMaxStreamN - totalElems;
+        if (remain == 0u)
+        {
+            lens[s] = 0u;
+            modes[s] = 0u;
+            offsets[s] = totalElems;
+            starts[s] = T(0);
+            continue;
+        }
+        const unsigned capN = remain < (2u * BS + 64u) ? remain : (2u * BS + 64u);
+        const uint8_t nb = cur.nextU8() % 6u;
+        unsigned sn = 0u;
+        if (nb == 0u) sn = 0u;
+        else if (nb == 1u) sn = 1u;
+        else if (nb == 2u) sn = cur.range(1u, capN < (BS - 1u) ? capN : (BS - 1u));
+        else if (nb == 3u) sn = capN >= BS ? BS : capN;
+        else sn = cur.range(1u, capN);
+
+        const unsigned smode = cur.nextU8() % 3u;
+        const unsigned sdist = cur.nextU8();
+        const unsigned sb = cur.range(0u, W);
+        const unsigned spb = cur.range(0u, W - sb);
+        const T sstart = (cur.nextU8() & 1u) ? static_cast<T>(~T(0) - T(s * 7u)) : static_cast<T>(cur.nextU64());
+
+        offsets[s] = totalElems;
+        lens[s] = sn;
+        modes[s] = smode;
+        starts[s] = sstart;
+
+        fillBlockPattern<T>(allIn + totalElems, sn, sdist, sb, spb, cur.range(1u, 95u), cur.nextU8() & 3u, cur);
+        applySurgicalFuzzOverlays<T>(allIn + totalElems, sn, cur);
+        applyDeltaMode<T>(allIn + totalElems, sn, smode, sstart);
+        totalElems += sn;
+    }
+
+    // Encode all streams back-to-back with backend 0 (scalar)
+    size_t refTotalBytes = 0u;
+    for (unsigned s = 0u; s < numStreams; ++s)
+    {
+        refTotalBytes += callVTableEncode<T, BS>(backends.items[0], 1u, modes[s],
+                                                 allIn + offsets[s], lens[s],
+                                                 sc.encRef + refTotalBytes, starts[s]);
+    }
+    if (refTotalBytes > kMaxEncodedBytes)
+    {
+        failOracle("concatenated arena exceeded kMaxEncodedBytes", backends.items[0]->name, nullptr,
+                   W, BS, 5u, 0u, totalElems, refTotalBytes, kMaxEncodedBytes);
+    }
+
+    // Every other ISA backend must produce the exact same concatenated arena bytes
+    for (unsigned bi = 1u; bi < backends.count; ++bi)
+    {
+        size_t altTotalBytes = 0u;
+        for (unsigned s = 0u; s < numStreams; ++s)
+        {
+            altTotalBytes += callVTableEncode<T, BS>(backends.items[bi], 1u, modes[s],
+                                                     allIn + offsets[s], lens[s],
+                                                     sc.encAlt + altTotalBytes, starts[s]);
+        }
+        if (altTotalBytes != refTotalBytes ||
+            (refTotalBytes > 0u && std::memcmp(sc.encRef, sc.encAlt, refTotalBytes) != 0))
+        {
+            failOracle("concatenated arena cross-ISA wire mismatch", backends.items[0]->name, backends.items[bi]->name,
+                       W, BS, 5u, 0u, totalElems, refTotalBytes, altTotalBytes);
+        }
+    }
+
+    // Copy tightly into BOTH trailing-guarded AND leading-guarded PROT_NONE arenas (0-byte slack!)
+    // and cursor-step decode every stream across ALL ISA backends.
+    uint8_t* tailArena = sc.guard.endAligned(refTotalBytes);
+    if (refTotalBytes > 0u) std::memcpy(tailArena, sc.encRef, refTotalBytes);
+    for (unsigned di = 0u; di < backends.count; ++di)
+    {
+        size_t rpos = 0u;
+        for (unsigned s = 0u; s < numStreams; ++s)
+        {
+            const size_t sBytes = static_cast<size_t>(lens[s]) * sizeof(T);
+            T* outSlice = reinterpret_cast<T*>(sc.outGuard.endAligned(sBytes));
+            if (sBytes > 0u) std::memset(outSlice, 0xCC, sBytes);
+            rpos += callVTableDecode<T, BS>(backends.items[di], 1u, modes[s],
+                                            tailArena + rpos, lens[s], outSlice, starts[s]);
+            if (sBytes > 0u && std::memcmp(outSlice, allIn + offsets[s], sBytes) != 0)
+            {
+                failOracle("concatenated arena trailing-guard decode mismatch", backends.items[di]->name, nullptr,
+                           W, BS, 5u, modes[s], lens[s], s, rpos);
+            }
+        }
+        if (rpos != refTotalBytes)
+        {
+            failOracle("concatenated arena trailing-guard end cursor mismatch", backends.items[di]->name, nullptr,
+                       W, BS, 5u, 0u, totalElems, rpos, refTotalBytes);
+        }
+    }
+
+    uint8_t* headArena = sc.guard.startAligned();
+    if (refTotalBytes > 0u) std::memcpy(headArena, sc.encRef, refTotalBytes);
+    for (unsigned di = 0u; di < backends.count; ++di)
+    {
+        size_t rpos = 0u;
+        for (unsigned s = 0u; s < numStreams; ++s)
+        {
+            const size_t sBytes = static_cast<size_t>(lens[s]) * sizeof(T);
+            T* outSlice = reinterpret_cast<T*>(sc.outGuard.startAligned());
+            if (sBytes > 0u) std::memset(outSlice, 0x5A, sBytes);
+            rpos += callVTableDecode<T, BS>(backends.items[di], 1u, modes[s],
+                                            headArena + rpos, lens[s], outSlice, starts[s]);
+            if (sBytes > 0u && std::memcmp(outSlice, allIn + offsets[s], sBytes) != 0)
+            {
+                failOracle("concatenated arena leading-guard decode mismatch", backends.items[di]->name, nullptr,
+                           W, BS, 5u, modes[s], lens[s], s, rpos);
+            }
+        }
+        if (rpos != refTotalBytes)
+        {
+            failOracle("concatenated arena leading-guard end cursor mismatch", backends.items[di]->name, nullptr,
+                       W, BS, 5u, 0u, totalElems, rpos, refTotalBytes);
+        }
+    }
+}
+
 // Drive one complete structured fuzz testcase from raw bytes (used by BOTH libFuzzer and soak driver!).
-inline void runOneStructuredCase(Scratch& sc, const BackendList& backends, const uint8_t* data, size_t size) noexcept
+// Optional wireFile mode:
+//   wireMode == 0: normal full oracle verification (fuzz/soak)
+//   wireMode == 1: export active-backend wire bytes for cross-architecture verification
+//   wireMode == 2: read foreign-architecture wire bytes, decode on ALL local backends, and assert byte-identity!
+inline void runOneStructuredCase(Scratch& sc, const BackendList& backends, const uint8_t* data, size_t size,
+                                 int wireMode = 0, FILE* wireFile = nullptr) noexcept
 {
     ByteCursor cur(data, size);
 
@@ -1053,6 +1210,22 @@ inline void runOneStructuredCase(Scratch& sc, const BackendList& backends, const
     const unsigned kind = (tag >> 2) & 3u; // 0=Block, 1=Stream, 2=Tail, 3=RawBitops
     const unsigned mode = ((tag >> 4) & 3u) % 3u; // 0=plain, 1=delta0, 2=delta1
     const bool heterogeneous = (tag & 0x40u) != 0u;
+    const bool concatArena = (wireMode == 0) && (kind == 1u) && ((tag & 0x80u) != 0u) && ((cur.fallback.nextU64() & 3u) == 0u);
+
+    if (concatArena)
+    {
+        if (!isU64)
+        {
+            if (isB256) verifyConcatenatedArenaCase<uint32_t, 256>(sc, backends, cur);
+            else verifyConcatenatedArenaCase<uint32_t, 128>(sc, backends, cur);
+        }
+        else
+        {
+            if (isB256) verifyConcatenatedArenaCase<uint64_t, 256>(sc, backends, cur);
+            else verifyConcatenatedArenaCase<uint64_t, 128>(sc, backends, cur);
+        }
+        return;
+    }
 
     const unsigned bs = isB256 ? 256u : 128u;
     const unsigned W = isU64 ? 64u : 32u;
@@ -1076,15 +1249,21 @@ inline void runOneStructuredCase(Scratch& sc, const BackendList& backends, const
     }
     else if (kind == 1u)
     {
-        // Stream: bias toward small/boundary sizes (0, 1, bs-1, bs, bs+1, 2*bs+tail, up to kMaxStreamN)
-        const uint8_t bucket = cur.nextU8() % 8u;
-        if (bucket == 0u) n = 0u;
-        else if (bucket == 1u) n = 1u;
-        else if (bucket == 2u) n = cur.range(2u, bs - 1u);
-        else if (bucket == 3u) n = bs;
-        else if (bucket == 4u) n = bs + cur.range(1u, 15u);
-        else if (bucket == 5u) n = 2u * bs + cur.range(0u, bs - 1u);
-        else n = cur.range(1u, kMaxStreamN);
+        // Stream: bias toward small/boundary sizes + occasional ClickHouse granule sizes (4095..16384)
+        const uint8_t bucket = cur.nextU8() % 32u;
+        if (bucket < 4u) n = 0u;
+        else if (bucket < 8u) n = 1u;
+        else if (bucket < 12u) n = cur.range(2u, bs - 1u);
+        else if (bucket < 16u) n = bs;
+        else if (bucket < 20u) n = bs + cur.range(1u, 15u);
+        else if (bucket < 24u) n = 2u * bs + cur.range(0u, bs - 1u);
+        else if (bucket < 31u) n = cur.range(1u, 1024u);
+        else
+        {
+            // Real ClickHouse granule sizes (keep rare ~3% of streams so throughput stays high)
+            const unsigned granules[6] = {4095u, 4096u, 8191u, 8192u, 8193u, kMaxStreamN};
+            n = granules[cur.nextU8() % 6u];
+        }
     }
     else
     {
@@ -1103,6 +1282,31 @@ inline void runOneStructuredCase(Scratch& sc, const BackendList& backends, const
     else if (startSel == 2u) start64 = isU64 ? (uint64_t(1) << 63) : (uint64_t(1) << 31);
     else start64 = cur.nextU64();
 
+    auto handleWireExchange = [&](auto encodeFn, auto decodeAllFn, size_t maxSz) {
+        if (wireMode == 1)
+        {
+            const size_t sz = encodeFn(sc.encRef);
+            const uint32_t sz32 = static_cast<uint32_t>(sz);
+            if (std::fwrite(&sz32, 4u, 1u, wireFile) != 1u ||
+                (sz > 0u && std::fwrite(sc.encRef, 1u, sz, wireFile) != sz))
+                failOracle("wire export fwrite failed", abpfor::activeBackendName(), nullptr, W, bs, kind, mode, n);
+        }
+        else
+        {
+            uint32_t foreignSz = 0u;
+            if (std::fread(&foreignSz, 4u, 1u, wireFile) != 1u || foreignSz > maxSz ||
+                (foreignSz > 0u && std::fread(sc.encRef, 1u, foreignSz, wireFile) != foreignSz))
+                failOracle("wire verify fread failed", abpfor::activeBackendName(), nullptr, W, bs, kind, mode, n);
+            // 1. Re-encode locally and assert byte-for-byte wire identity with foreign architecture!
+            const size_t localSz = encodeFn(sc.encAlt);
+            if (localSz != foreignSz || (foreignSz > 0u && std::memcmp(sc.encRef, sc.encAlt, foreignSz) != 0))
+                failOracle("CROSS-ARCH RANDOM CORPUS WIRE MISMATCH", abpfor::activeBackendName(), "foreign_arch",
+                           W, bs, kind, mode, n, localSz, foreignSz);
+            // 2. Decode foreign architecture's compressed bytes on EVERY local ISA backend!
+            decodeAllFn(sc.encRef, foreignSz);
+        }
+    };
+
     if (!isU64)
     {
         auto* in = reinterpret_cast<uint32_t*>(sc.inBuf);
@@ -1114,13 +1318,29 @@ inline void runOneStructuredCase(Scratch& sc, const BackendList& backends, const
             applySurgicalFuzzOverlays<uint32_t>(in, n, cur);
             const uint32_t m = abpfor::mask<uint32_t>(b);
             for (unsigned i = 0; i < n; ++i) in[i] &= m;
-            verifyRawBitopsCase<uint32_t>(sc, b, n, in, start32);
+            if (wireMode == 0)
+            {
+                verifyRawBitopsCase<uint32_t>(sc, b, n, in, start32);
+            }
+            else
+            {
+                handleWireExchange(
+                    [&](uint8_t* dst) { return static_cast<size_t>(abpfor::pack(in, n, dst, b) - dst); },
+                    [&](const uint8_t* src, size_t sz) {
+                        auto* out = reinterpret_cast<uint32_t*>(sc.outBuf);
+                        const uint8_t* e = abpfor::unpack(src, n, out, b);
+                        if (static_cast<size_t>(e - src) != sz ||
+                            (n > 0u && std::memcmp(out, in, n * sizeof(uint32_t)) != 0))
+                            failOracle("cross-arch raw pack32 decode mismatch", abpfor::activeBackendName(), "foreign",
+                                       32u, 0u, 3u, b, n);
+                    },
+                    kMaxEncodedBytes);
+            }
             return;
         }
 
         if (heterogeneous && n > bs)
         {
-            // Fill each block with a distinct adversarial distribution to stress inter-block carry & state!
             for (unsigned pos = 0u; pos < n;)
             {
                 const unsigned chunk = (n - pos >= bs) ? bs : (n - pos);
@@ -1139,10 +1359,45 @@ inline void runOneStructuredCase(Scratch& sc, const BackendList& backends, const
         applySurgicalFuzzOverlays<uint32_t>(in, n, cur);
         applyDeltaMode<uint32_t>(in, n, mode, start32);
 
-        if (isB256)
-            verifyCodecCase<uint32_t, 256>(sc, backends, kind, mode, in, n, start32, alignOff);
+        if (wireMode == 0)
+        {
+            if (isB256)
+                verifyCodecCase<uint32_t, 256>(sc, backends, kind, mode, in, n, start32, alignOff);
+            else
+                verifyCodecCase<uint32_t, 128>(sc, backends, kind, mode, in, n, start32, alignOff);
+        }
+        else if (isB256)
+        {
+            handleWireExchange(
+                [&](uint8_t* dst) { return callPublicEncode<uint32_t, 256>(kind, mode, in, n, dst, start32); },
+                [&](const uint8_t* src, size_t sz) {
+                    auto* out = reinterpret_cast<uint32_t*>(sc.outBuf);
+                    for (unsigned di = 0u; di < backends.count; ++di)
+                    {
+                        const size_t c = callVTableDecode<uint32_t, 256>(backends.items[di], kind, mode, src, n, out, start32);
+                        if (c != sz || (n > 0u && std::memcmp(out, in, n * sizeof(uint32_t)) != 0))
+                            failOracle("cross-arch b256 u32 decode mismatch", backends.items[di]->name, "foreign",
+                                       32u, 256u, kind, mode, n, c, sz);
+                    }
+                },
+                kMaxEncodedBytes);
+        }
         else
-            verifyCodecCase<uint32_t, 128>(sc, backends, kind, mode, in, n, start32, alignOff);
+        {
+            handleWireExchange(
+                [&](uint8_t* dst) { return callPublicEncode<uint32_t, 128>(kind, mode, in, n, dst, start32); },
+                [&](const uint8_t* src, size_t sz) {
+                    auto* out = reinterpret_cast<uint32_t*>(sc.outBuf);
+                    for (unsigned di = 0u; di < backends.count; ++di)
+                    {
+                        const size_t c = callVTableDecode<uint32_t, 128>(backends.items[di], kind, mode, src, n, out, start32);
+                        if (c != sz || (n > 0u && std::memcmp(out, in, n * sizeof(uint32_t)) != 0))
+                            failOracle("cross-arch b128 u32 decode mismatch", backends.items[di]->name, "foreign",
+                                       32u, 128u, kind, mode, n, c, sz);
+                    }
+                },
+                kMaxEncodedBytes);
+        }
     }
     else
     {
@@ -1154,7 +1409,24 @@ inline void runOneStructuredCase(Scratch& sc, const BackendList& backends, const
             applySurgicalFuzzOverlays<uint64_t>(in, n, cur);
             const uint64_t m = abpfor::mask<uint64_t>(b);
             for (unsigned i = 0; i < n; ++i) in[i] &= m;
-            verifyRawBitopsCase<uint64_t>(sc, b, n, in, start64);
+            if (wireMode == 0)
+            {
+                verifyRawBitopsCase<uint64_t>(sc, b, n, in, start64);
+            }
+            else
+            {
+                handleWireExchange(
+                    [&](uint8_t* dst) { return static_cast<size_t>(abpfor::pack(in, n, dst, b) - dst); },
+                    [&](const uint8_t* src, size_t sz) {
+                        auto* out = sc.outBuf;
+                        const uint8_t* e = abpfor::unpack(src, n, out, b);
+                        if (static_cast<size_t>(e - src) != sz ||
+                            (n > 0u && std::memcmp(out, in, n * sizeof(uint64_t)) != 0))
+                            failOracle("cross-arch raw pack64 decode mismatch", abpfor::activeBackendName(), "foreign",
+                                       64u, 0u, 3u, b, n);
+                    },
+                    kMaxEncodedBytes);
+            }
             return;
         }
 
@@ -1178,10 +1450,45 @@ inline void runOneStructuredCase(Scratch& sc, const BackendList& backends, const
         applySurgicalFuzzOverlays<uint64_t>(in, n, cur);
         applyDeltaMode<uint64_t>(in, n, mode, start64);
 
-        if (isB256)
-            verifyCodecCase<uint64_t, 256>(sc, backends, kind, mode, in, n, start64, alignOff);
+        if (wireMode == 0)
+        {
+            if (isB256)
+                verifyCodecCase<uint64_t, 256>(sc, backends, kind, mode, in, n, start64, alignOff);
+            else
+                verifyCodecCase<uint64_t, 128>(sc, backends, kind, mode, in, n, start64, alignOff);
+        }
+        else if (isB256)
+        {
+            handleWireExchange(
+                [&](uint8_t* dst) { return callPublicEncode<uint64_t, 256>(kind, mode, in, n, dst, start64); },
+                [&](const uint8_t* src, size_t sz) {
+                    auto* out = sc.outBuf;
+                    for (unsigned di = 0u; di < backends.count; ++di)
+                    {
+                        const size_t c = callVTableDecode<uint64_t, 256>(backends.items[di], kind, mode, src, n, out, start64);
+                        if (c != sz || (n > 0u && std::memcmp(out, in, n * sizeof(uint64_t)) != 0))
+                            failOracle("cross-arch b256 u64 decode mismatch", backends.items[di]->name, "foreign",
+                                       64u, 256u, kind, mode, n, c, sz);
+                    }
+                },
+                kMaxEncodedBytes);
+        }
         else
-            verifyCodecCase<uint64_t, 128>(sc, backends, kind, mode, in, n, start64, alignOff);
+        {
+            handleWireExchange(
+                [&](uint8_t* dst) { return callPublicEncode<uint64_t, 128>(kind, mode, in, n, dst, start64); },
+                [&](const uint8_t* src, size_t sz) {
+                    auto* out = sc.outBuf;
+                    for (unsigned di = 0u; di < backends.count; ++di)
+                    {
+                        const size_t c = callVTableDecode<uint64_t, 128>(backends.items[di], kind, mode, src, n, out, start64);
+                        if (c != sz || (n > 0u && std::memcmp(out, in, n * sizeof(uint64_t)) != 0))
+                            failOracle("cross-arch b128 u64 decode mismatch", backends.items[di]->name, "foreign",
+                                       64u, 128u, kind, mode, n, c, sz);
+                    }
+                },
+                kMaxEncodedBytes);
+        }
     }
 }
 

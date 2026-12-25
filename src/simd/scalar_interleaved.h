@@ -109,7 +109,7 @@ template <unsigned Lanes> inline uint8_t* packInterleaved(const uint32_t* in, ui
     // Convert stripe words to LE before writing
     for (unsigned i = 0; i < numWords; ++i) stripeBuf[i] = ::abpfor::detail::nativeToLe(stripeBuf[i]);
 
-    unsigned totalBytes = packedBytes(count, b);
+    size_t totalBytes = packedBytes(count, b);
     std::memcpy(out, stripeBuf, totalBytes);
     return out + totalBytes;
 }

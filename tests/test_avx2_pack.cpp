@@ -39,7 +39,7 @@ static void test_roundtrip_i8()
 
         uint8_t* end = abpfor::packI8(orig, packed, b);
         unsigned written = static_cast<unsigned>(end - packed);
-        unsigned expected = abpfor::packedBytes(256, b);
+        unsigned expected = static_cast<unsigned>(abpfor::packedBytes(256, b));
         CHECK(written == expected, "b=%u: pack wrote %u, expected %u", b, written, expected);
 
         const uint8_t* consumed = abpfor::unpackI8(packed, decoded, b);

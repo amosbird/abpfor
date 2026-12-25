@@ -162,7 +162,7 @@ template <unsigned B> ABPFOR_INLINE uint8_t* packI8_impl(const uint32_t* in, uin
 
         PackGroup8<B, 0, 32>::run(in, stripes);
 
-        unsigned totalBytes = packedBytes(256, B);
+        size_t totalBytes = packedBytes(256, B);
         std::memcpy(out, stripes, totalBytes);
         return out + totalBytes;
     }

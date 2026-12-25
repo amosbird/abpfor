@@ -59,15 +59,16 @@ jobs:
           echo "Max RelWithDebInfo .o size: ${MAX_OBJ} bytes"
           test "${MAX_OBJ}" -le 12582912
 
-      - name: ASan + UBSan (18/18 tests + exhaustive sweep)
+      - name: ASan + Strict UBSan (18/18 tests + exhaustive sweep)
         run: |
+          STRICT_UBSAN="undefined,bounds,local-bounds,implicit-signed-integer-truncation,implicit-integer-sign-change"
           cmake -S . -B build_asan -G Ninja \
             -DCMAKE_CXX_COMPILER=clang++-18 -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -Werror" \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,${STRICT_UBSAN} -fno-sanitize-recover=all -fno-omit-frame-pointer -Werror" \
             -DABPFOR_BUILD_TESTS=ON
           cmake --build build_asan
           ctest --test-dir build_asan --output-on-failure
-          clang++-18 -std=c++20 -O2 -g -fsanitize=address,undefined -fno-sanitize-recover=all -pthread \
+          clang++-18 -std=c++20 -O2 -g -fsanitize=address,${STRICT_UBSAN} -fno-sanitize-recover=all -pthread \
             -Wall -Wextra -Werror -Iinclude -Isrc fuzz/soak_abpfor.cpp build_asan/libabpfor.a -o build_asan/soak_asan
           ./build_asan/soak_asan --exhaustive --soak --threads 4 --seconds 10
 
@@ -162,15 +163,16 @@ jobs:
             ctest --test-dir "build_${cfg}" --output-on-failure
           done
 
-      - name: ASan + UBSan (all ARM64 tests + NEON kernels + soak)
+      - name: ASan + Strict UBSan (all ARM64 tests + NEON kernels + soak)
         run: |
+          STRICT_UBSAN="undefined,bounds,local-bounds,implicit-signed-integer-truncation,implicit-integer-sign-change"
           cmake -S . -B build_asan -G Ninja \
             -DCMAKE_CXX_COMPILER=clang++-18 -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -Werror" \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,${STRICT_UBSAN} -fno-sanitize-recover=all -fno-omit-frame-pointer -Werror" \
             -DABPFOR_BUILD_TESTS=ON
           cmake --build build_asan
           ctest --test-dir build_asan --output-on-failure
-          clang++-18 -std=c++20 -O2 -g -fsanitize=address,undefined -fno-sanitize-recover=all -pthread \
+          clang++-18 -std=c++20 -O2 -g -fsanitize=address,${STRICT_UBSAN} -fno-sanitize-recover=all -pthread \
             -Wall -Wextra -Werror -Iinclude -Isrc fuzz/soak_abpfor.cpp build_asan/libabpfor.a -o build_asan/soak_asan
           ./build_asan/soak_asan --exhaustive --soak --threads 4 --seconds 10
 

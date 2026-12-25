@@ -40,10 +40,10 @@ static unsigned manualCost(const uint32_t* in, unsigned n, unsigned b, Strategy 
     unsigned pb = (maxBits > b) ? maxBits - b : 0;
 
     if (outlierCount == 0)
-        return abpfor::packedBytes(n, b) + 1;
+        return static_cast<unsigned>(abpfor::packedBytes(n, b) + 1);
 
-    unsigned basePack = abpfor::packedBytes(n, b);
-    unsigned outlierPack = abpfor::packedBytes(outlierCount, pb);
+    unsigned basePack = static_cast<unsigned>(abpfor::packedBytes(n, b));
+    unsigned outlierPack = static_cast<unsigned>(abpfor::packedBytes(outlierCount, pb));
 
     if (strat == Bitmap)
         return 2 + n / 8 + outlierPack + basePack;
@@ -165,7 +165,7 @@ static void test_cost_minimal()
             // constant
             ourCost = 1 + ((b + 7u) >> 3);
         } else if (pbx == 0) {
-            ourCost = abpfor::packedBytes(128, b) + 1;
+            ourCost = static_cast<unsigned>(abpfor::packedBytes(128, b) + 1);
         } else if (pbx == 33) {
             ourCost = manualCost(data, 128, b, Bitmap);
         } else {
@@ -191,7 +191,7 @@ static void test_cost_minimal()
         }
 
         // Also check against bitpack-only at maxBits
-        unsigned bitpackOnly = abpfor::packedBytes(128, maxBits) + 1;
+        unsigned bitpackOnly = static_cast<unsigned>(abpfor::packedBytes(128, maxBits) + 1);
         CHECK(ourCost <= bitpackOnly,
               "trial=%u: cost %u > bitpackOnly %u", trial, ourCost, bitpackOnly);
     }

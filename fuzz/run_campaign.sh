@@ -47,16 +47,18 @@ echo "  COV_INTERVAL : ${COV_INTERVAL}s"
 
 echo "=== [1/4] Building engines + full test suites ==="
 
-# 1. ASan + UBSan + libFuzzer
+STRICT_UBSAN="undefined,bounds,local-bounds,implicit-signed-integer-truncation,implicit-integer-sign-change"
+
+# 1. ASan + Strict UBSan + libFuzzer
 cmake -S "${SRC_DIR}" -B "${WORK_DIR}/b_asan" -G Ninja \
   -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-  -DCMAKE_CXX_FLAGS="-fsanitize=fuzzer-no-link,address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer" \
+  -DCMAKE_CXX_FLAGS="-fsanitize=fuzzer-no-link,address,${STRICT_UBSAN} -fno-sanitize-recover=all -fno-omit-frame-pointer" \
   -DABPFOR_BUILD_TESTS=ON > "${WORK_DIR}/logs/cmake_asan.log" 2>&1
 cmake --build "${WORK_DIR}/b_asan" > "${WORK_DIR}/logs/build_asan.log" 2>&1
-clang++ -std=c++20 -O2 -g -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
+clang++ -std=c++20 -O2 -g -fsanitize=fuzzer,address,${STRICT_UBSAN} -fno-sanitize-recover=all -fno-omit-frame-pointer \
   -Wall -Wextra -Werror -I"${SRC_DIR}/include" -I"${SRC_DIR}/src" \
   "${SRC_DIR}/fuzz/fuzz_abpfor.cpp" "${WORK_DIR}/b_asan/libabpfor.a" -o "${WORK_DIR}/fuzz_asan"
-clang++ -std=c++20 -O2 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
+clang++ -std=c++20 -O2 -g -fsanitize=address,${STRICT_UBSAN} -fno-sanitize-recover=all -fno-omit-frame-pointer \
   -Wall -Wextra -Werror -pthread -I"${SRC_DIR}/include" -I"${SRC_DIR}/src" \
   "${SRC_DIR}/fuzz/soak_abpfor.cpp" "${WORK_DIR}/b_asan/libabpfor.a" -o "${WORK_DIR}/soak_asan"
 
@@ -88,13 +90,13 @@ cmake --build "${WORK_DIR}/b_o3" > "${WORK_DIR}/logs/build_o3.log" 2>&1
 clang++ -std=c++20 -O3 -DNDEBUG -Wall -Wextra -Werror -pthread -I"${SRC_DIR}/include" -I"${SRC_DIR}/src" \
   "${SRC_DIR}/fuzz/soak_abpfor.cpp" "${WORK_DIR}/b_o3/libabpfor.a" -o "${WORK_DIR}/soak_o3"
 
-# 5. Debug -O0 + UBSan
+# 5. Debug -O0 + Strict UBSan
 cmake -S "${SRC_DIR}" -B "${WORK_DIR}/b_dbg" -G Ninja \
   -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Debug \
-  -DCMAKE_CXX_FLAGS="-fsanitize=undefined -fno-sanitize-recover=all" \
+  -DCMAKE_CXX_FLAGS="-fsanitize=${STRICT_UBSAN} -fno-sanitize-recover=all" \
   -DABPFOR_BUILD_TESTS=OFF > "${WORK_DIR}/logs/cmake_dbg.log" 2>&1
 cmake --build "${WORK_DIR}/b_dbg" --target abpfor > "${WORK_DIR}/logs/build_dbg.log" 2>&1
-clang++ -std=c++20 -O0 -g -fsanitize=undefined -fno-sanitize-recover=all \
+clang++ -std=c++20 -O0 -g -fsanitize=${STRICT_UBSAN} -fno-sanitize-recover=all \
   -Wall -Wextra -Werror -pthread -I"${SRC_DIR}/include" -I"${SRC_DIR}/src" \
   "${SRC_DIR}/fuzz/soak_abpfor.cpp" "${WORK_DIR}/b_dbg/libabpfor.a" -o "${WORK_DIR}/soak_dbg"
 

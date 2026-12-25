@@ -118,27 +118,27 @@ static inline void storeU16(unsigned char* out, uint16_t v)
 static inline void copyU32ArrayToLe(unsigned char* out, const uint32_t* in, unsigned n)
 {
 #if ABPFOR_BIG_ENDIAN
-    for (unsigned i = 0; i < n; ++i)
+    for (size_t i = 0; i < n; ++i)
     {
         uint32_t v = nativeToLe(in[i]);
         memcpy(out + i * 4u, &v, 4);
     }
 #else
-    memcpy(out, in, n * 4u);
+    memcpy(out, in, static_cast<size_t>(n) * 4u);
 #endif
 }
 
 static inline void copyU32ArrayFromLe(uint32_t* out, const unsigned char* in, unsigned n)
 {
 #if ABPFOR_BIG_ENDIAN
-    for (unsigned i = 0; i < n; ++i)
+    for (size_t i = 0; i < n; ++i)
     {
         uint32_t v;
         memcpy(&v, in + i * 4u, 4);
         out[i] = leToNative(v);
     }
 #else
-    memcpy(out, in, n * 4u);
+    memcpy(out, in, static_cast<size_t>(n) * 4u);
 #endif
 }
 

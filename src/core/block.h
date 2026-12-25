@@ -282,7 +282,7 @@ static size_t decodeBlockOutliers(const uint8_t* in, unsigned n, T* out, uint8_t
         ip = unpack(ip, n, out, b);
 
         // Unpack residuals and merge at positions.
-        const unsigned baseBytes = packedBytes(n, b);
+        const size_t baseBytes = packedBytes(n, b);
         // Fast fused 64-bit load only when:
         //   1. `pb <= 57u` (worst-case bit_off == 7, 7 + 57 == 64 fits in one uint64_t;
         //      for uint64_t with pb >= 58, a single 64-bit load truncates top bits!), and

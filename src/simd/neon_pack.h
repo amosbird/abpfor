@@ -170,7 +170,7 @@ template <unsigned B> ABPFOR_INLINE uint8_t* packI4_impl(const uint32_t* in, uin
 
         NeonPackGroup<B, 0, 32>::run(in, stripes);
 
-        unsigned totalBytes = packedBytes(128, B);
+        size_t totalBytes = packedBytes(128, B);
         std::memcpy(out, stripes, totalBytes);
         return out + totalBytes;
     }
@@ -394,7 +394,7 @@ template <unsigned B> ABPFOR_INLINE uint8_t* packI8_impl(const uint32_t* in, uin
 
         // Interleave lo/hi into output: each stripe is [lo4, hi4] = 32 bytes.
         // For 256 values at width B, totalBytes = 32 * B and numStripes = B.
-        unsigned totalBytes = packedBytes(256, B);
+        size_t totalBytes = packedBytes(256, B);
         uint8_t* op = out;
         for (unsigned i = 0; i < numStripes; ++i)
         {

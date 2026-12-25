@@ -303,7 +303,7 @@ template <unsigned B> static ABPFOR_INLINE unsigned char* pack_b(const uint32_t*
     if constexpr (B == 32)
     {
         detail::copyU32ArrayToLe(out, in, n);
-        return out + n * 4u;
+        return out + static_cast<size_t>(n) * 4u;
     }
     else if constexpr (B == 2)
     {
@@ -900,7 +900,7 @@ static ABPFOR_INLINE const unsigned char* unpack_b(const unsigned char* in, unsi
     if constexpr (B == 32)
     {
         detail::copyU32ArrayFromLe(out, in, n);
-        return in + n * 4u;
+        return in + static_cast<size_t>(n) * 4u;
     }
     else if constexpr (B == 1)
     {

@@ -237,8 +237,9 @@ template <unsigned B> unsigned char* pack64_b(const uint64_t* in, unsigned n, un
 {
     if constexpr (B == 64)
     {
-        std::memcpy(out, in, n * 8u);
-        return out + n * 8u;
+        const size_t bytes = static_cast<size_t>(n) * 8u;
+        std::memcpy(out, in, bytes);
+        return out + bytes;
     }
     else
     {
@@ -529,7 +530,7 @@ template <unsigned B> const unsigned char* unpack64_b(const unsigned char* in, u
 
     if constexpr (B == 64)
     {
-        std::memcpy(out, in, n * 8u);
+        std::memcpy(out, in, static_cast<size_t>(n) * 8u);
         return ret;
     }
     else

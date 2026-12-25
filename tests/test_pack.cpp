@@ -49,7 +49,7 @@ static void test_pack32_roundtrip()
 
             uint8_t* end = abpfor::pack(orig, n, packed, b);
             unsigned written = static_cast<unsigned>(end - packed);
-            unsigned expected = abpfor::packedBytes(n, b);
+            unsigned expected = static_cast<unsigned>(abpfor::packedBytes(n, b));
 
             CHECK(written == expected,
                   "b=%u n=%u: pack wrote %u bytes, expected %u", b, n, written, expected);
@@ -95,7 +95,7 @@ static void test_pack64_roundtrip()
 
             uint8_t* end = abpfor::pack(orig, n, packed, b);
             unsigned written = static_cast<unsigned>(end - packed);
-            unsigned expected = abpfor::packedBytes(n, b);
+            unsigned expected = static_cast<unsigned>(abpfor::packedBytes(n, b));
 
             CHECK(written == expected,
                   "b=%u n=%u: pack64 wrote %u, expected %u", b, n, written, expected);

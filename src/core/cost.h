@@ -23,8 +23,8 @@ template <typename T>
 static unsigned costSweep(const unsigned* cnt, unsigned n, unsigned maxBits, unsigned* pbx)
 {
     constexpr unsigned W = kMaxBits<T>;
-    unsigned bitmapBytes = divCeil(n, 8u);
-    unsigned bestCost = packedBytes(n, maxBits) + 1;
+    size_t bitmapBytes = divCeil(n, 8u);
+    size_t bestCost = packedBytes(n, maxBits) + 1;
     unsigned bestB = maxBits;
     unsigned bestPbx = 0;
     unsigned outlierCount = 0;
@@ -34,13 +34,13 @@ static unsigned costSweep(const unsigned* cnt, unsigned n, unsigned maxBits, uns
         outlierCount += cnt[b + 1];
 
         unsigned pb = maxBits - b;
-        unsigned basePack = packedBytes(n, b);
-        unsigned outlierPack = packedBytes(outlierCount, pb);
+        size_t basePack = packedBytes(n, b);
+        size_t outlierPack = packedBytes(outlierCount, pb);
 
-        unsigned bmpCost = 2 + bitmapBytes + outlierPack + basePack;
-        unsigned spsCost = 3 + outlierCount + outlierPack + basePack;
+        size_t bmpCost = 2 + bitmapBytes + outlierPack + basePack;
+        size_t spsCost = 3 + outlierCount + outlierPack + basePack;
 
-        unsigned thisCost;
+        size_t thisCost;
         unsigned thisPbx;
         if (bmpCost <= spsCost)
         {
@@ -54,7 +54,7 @@ static unsigned costSweep(const unsigned* cnt, unsigned n, unsigned maxBits, uns
         }
 
         // shortcut: require meaningful savings to justify outlier overhead
-        unsigned noOutlierCost = packedBytes(n, maxBits) + 1;
+        size_t noOutlierCost = packedBytes(n, maxBits) + 1;
         if (thisCost < bestCost && noOutlierCost - thisCost > noOutlierCost / 64)
         {
             bestCost = thisCost;
@@ -174,8 +174,8 @@ static ABPFOR_NOINLINE unsigned optimalWidth(const T* in, unsigned n, unsigned* 
     // Note: this uses baseCost = packedBytes(n, b) + 1 which folds the header
     // byte into the base, giving slightly different thresholds than the primary
     // overload. Kept for wire-format stability (AGENTS.md: never change compressed sizes).
-    unsigned bitmapBytes = divCeil(n, 8u);
-    unsigned bestCost = packedBytes(n, maxBits) + 1;
+    size_t bitmapBytes = divCeil(n, 8u);
+    size_t bestCost = packedBytes(n, maxBits) + 1;
     unsigned bestB = maxBits;
     unsigned bestPbx = 0;
     unsigned outlierCount = 0;
@@ -183,11 +183,12 @@ static ABPFOR_NOINLINE unsigned optimalWidth(const T* in, unsigned n, unsigned* 
     for (unsigned b = maxBits; b-- > 0;)
     {
         outlierCount += cnt[b + 1];
-        unsigned baseCost = packedBytes(n, b) + 1;
+        size_t baseCost = packedBytes(n, b) + 1;
         unsigned outlierBits = maxBits - b;
-        unsigned bitmapCost = baseCost + bitmapBytes + packedBytes(outlierCount, outlierBits);
-        unsigned sparseCost = baseCost + 1 + outlierCount + packedBytes(outlierCount, outlierBits);
-        unsigned thisCost, thisPbx;
+        size_t bitmapCost = baseCost + bitmapBytes + packedBytes(outlierCount, outlierBits);
+        size_t sparseCost = baseCost + 1 + outlierCount + packedBytes(outlierCount, outlierBits);
+        size_t thisCost;
+        unsigned thisPbx;
         if (bitmapCost <= sparseCost)
         {
             thisCost = bitmapCost;
@@ -200,7 +201,7 @@ static ABPFOR_NOINLINE unsigned optimalWidth(const T* in, unsigned n, unsigned* 
         }
         if (thisCost < bestCost)
         {
-            unsigned noOutlierCost = packedBytes(n, maxBits) + 1;
+            size_t noOutlierCost = packedBytes(n, maxBits) + 1;
             if (noOutlierCost - thisCost > noOutlierCost / 64)
             {
                 bestCost = thisCost;
