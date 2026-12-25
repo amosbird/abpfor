@@ -953,10 +953,131 @@ void testCoverageClosureEdges(const BackendList& backends)
     }
 }
 
+void exportOrVerifyCrossArchWire(const char* path, bool isExport) noexcept
+{
+    FILE* f = std::fopen(path, isExport ? "wb" : "rb");
+    check(f != nullptr, isExport ? "open cross-arch wire export file" : "open cross-arch wire verify file");
+    if (f == nullptr) return;
+
+    uint32_t u32[256], dec32[256];
+    uint64_t u64[256], dec64[256];
+    uint8_t enc[256 * 8u + 32u];
+    const BackendList backends = getBackends();
+
+    auto handleCase = [&](auto encodeFn, auto decodeFn, const auto* orig, auto* dec, unsigned n, const char* tag) {
+        if (isExport)
+        {
+            const size_t sz = encodeFn(enc);
+            const uint32_t sz32 = static_cast<uint32_t>(sz);
+            check(std::fwrite(&sz32, 4u, 1u, f) == 1u, "write fixture len");
+            check(sz == 0u || std::fwrite(enc, 1u, sz, f) == sz, "write fixture bytes");
+        }
+        else
+        {
+            uint32_t sz32 = 0u;
+            check(std::fread(&sz32, 4u, 1u, f) == 1u, "read fixture len");
+            check(sz32 <= sizeof(enc), "fixture len in bounds");
+            check(sz32 == 0u || std::fread(enc, 1u, sz32, f) == sz32, "read fixture bytes");
+            for (unsigned di = 0u; di < backends.count; ++di)
+            {
+                std::memset(dec, 0xCC, n * sizeof(orig[0]));
+                const size_t c = decodeFn(backends.items[di], enc, dec);
+                check(c == sz32 && std::memcmp(dec, orig, n * sizeof(orig[0])) == 0, tag);
+            }
+        }
+    };
+
+    for (unsigned k = 0; k < 6u; ++k)
+    {
+        for (unsigned mode = 0; mode < 3u; ++mode)
+        {
+            makeTypedBlockDeltas<uint32_t>(u32, 256u, k, 500u + k * 10u + mode);
+            applyDelta<uint32_t>(u32, 256u, mode, 12345u);
+            handleCase(
+                [&](uint8_t* dst) {
+                    return mode == 0u ? abpfor::b128::encodeBlock(u32, dst)
+                         : mode == 1u ? abpfor::b128::encodeBlockDelta0(u32, dst, 12345u)
+                                      : abpfor::b128::encodeBlockDelta1(u32, dst, 12345u);
+                },
+                [&](const abpfor::detail::BackendVTable* vt, const uint8_t* src, uint32_t* dst) {
+                    return vtDecode<uint32_t, 128>(vt, 0u, mode, src, 128u, dst, 12345u);
+                },
+                u32, dec32, 128u, "cross-arch b128 u32");
+            handleCase(
+                [&](uint8_t* dst) {
+                    return mode == 0u ? abpfor::b256::encodeBlock(u32, dst)
+                         : mode == 1u ? abpfor::b256::encodeBlockDelta0(u32, dst, 12345u)
+                                      : abpfor::b256::encodeBlockDelta1(u32, dst, 12345u);
+                },
+                [&](const abpfor::detail::BackendVTable* vt, const uint8_t* src, uint32_t* dst) {
+                    return vtDecode<uint32_t, 256>(vt, 0u, mode, src, 256u, dst, 12345u);
+                },
+                u32, dec32, 256u, "cross-arch b256 u32");
+            handleCase(
+                [&](uint8_t* dst) {
+                    return mode == 0u ? abpfor::b256::encodeTail(u32, 37u, dst)
+                         : mode == 1u ? abpfor::b256::encodeTailDelta0(u32, 37u, dst, 12345u)
+                                      : abpfor::b256::encodeTailDelta1(u32, 37u, dst, 12345u);
+                },
+                [&](const abpfor::detail::BackendVTable* vt, const uint8_t* src, uint32_t* dst) {
+                    return vtDecode<uint32_t, 256>(vt, 2u, mode, src, 37u, dst, 12345u);
+                },
+                u32, dec32, 37u, "cross-arch tail u32");
+
+            makeTypedBlockDeltas<uint64_t>(u64, 256u, k, 600u + k * 10u + mode);
+            applyDelta<uint64_t>(u64, 256u, mode, 9876543210ull);
+            handleCase(
+                [&](uint8_t* dst) {
+                    return mode == 0u ? abpfor::b128::encodeBlock(u64, dst)
+                         : mode == 1u ? abpfor::b128::encodeBlockDelta0(u64, dst, 9876543210ull)
+                                      : abpfor::b128::encodeBlockDelta1(u64, dst, 9876543210ull);
+                },
+                [&](const abpfor::detail::BackendVTable* vt, const uint8_t* src, uint64_t* dst) {
+                    return vtDecode<uint64_t, 128>(vt, 0u, mode, src, 128u, dst, 9876543210ull);
+                },
+                u64, dec64, 128u, "cross-arch b128 u64");
+            handleCase(
+                [&](uint8_t* dst) {
+                    return mode == 0u ? abpfor::b256::encodeBlock(u64, dst)
+                         : mode == 1u ? abpfor::b256::encodeBlockDelta0(u64, dst, 9876543210ull)
+                                      : abpfor::b256::encodeBlockDelta1(u64, dst, 9876543210ull);
+                },
+                [&](const abpfor::detail::BackendVTable* vt, const uint8_t* src, uint64_t* dst) {
+                    return vtDecode<uint64_t, 256>(vt, 0u, mode, src, 256u, dst, 9876543210ull);
+                },
+                u64, dec64, 256u, "cross-arch b256 u64");
+            handleCase(
+                [&](uint8_t* dst) {
+                    return mode == 0u ? abpfor::b256::encodeTail(u64, 37u, dst)
+                         : mode == 1u ? abpfor::b256::encodeTailDelta0(u64, 37u, dst, 9876543210ull)
+                                      : abpfor::b256::encodeTailDelta1(u64, 37u, dst, 9876543210ull);
+                },
+                [&](const abpfor::detail::BackendVTable* vt, const uint8_t* src, uint64_t* dst) {
+                    return vtDecode<uint64_t, 256>(vt, 2u, mode, src, 37u, dst, 9876543210ull);
+                },
+                u64, dec64, 37u, "cross-arch tail u64");
+        }
+    }
+
+    std::fclose(f);
+    std::printf("cross-arch wire %s (%s): %s\n", isExport ? "EXPORT" : "VERIFY", abpfor::activeBackendName(), path);
+}
+
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
+    if (argc == 3 && std::strcmp(argv[1], "--export-wire") == 0)
+    {
+        exportOrVerifyCrossArchWire(argv[2], true);
+        return g_failures ? 1 : 0;
+    }
+    if (argc == 3 && std::strcmp(argv[1], "--verify-wire") == 0)
+    {
+        exportOrVerifyCrossArchWire(argv[2], false);
+        return g_failures ? 1 : 0;
+    }
+
     const BackendList backends = getBackends();
     std::printf("test_production_integrity: active=%s, backends=%u\n", abpfor::activeBackendName(), backends.count);
 

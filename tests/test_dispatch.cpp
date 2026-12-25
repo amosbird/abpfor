@@ -534,6 +534,64 @@ int main()
     std::printf("Active backend: %s\n", active ? active : "(null)");
     check(active != nullptr && std::strlen(active) > 0, "activeBackendName() must be non-empty");
 
+    // Exhaustively test parseX86CpuCaps across all partial-ISA / OSXSAVE / XCR0 / LZCNT edge cases
+    {
+        constexpr uint32_t kSse3 = 1u << 0;
+        constexpr uint32_t kSsse3 = 1u << 9;
+        constexpr uint32_t kSse41 = 1u << 19;
+        constexpr uint32_t kSse42 = 1u << 20;
+        constexpr uint32_t kPopcnt = 1u << 23;
+        constexpr uint32_t kOsxsave = 1u << 27;
+        constexpr uint32_t kAvx = 1u << 28;
+        constexpr uint32_t kAllSse42 = kSse3 | kSsse3 | kSse41 | kSse42 | kPopcnt;
+        constexpr uint32_t kFullLeaf1 = kAllSse42 | kOsxsave | kAvx;
+        constexpr uint32_t kAvx2Bit = 1u << 5;
+        constexpr uint32_t kLzcntBit = 1u << 5;
+
+        // 1. maxLeaf == 0 -> neither SSE4.2 nor AVX2
+        auto c = abpfor::detail::parseX86CpuCaps(0u, kFullLeaf1, 0x6u, kAvx2Bit, 0x80000001u, kLzcntBit);
+        check(!c.sse42 && !c.avx2 && !c.neon, "parseX86CpuCaps maxLeaf==0");
+
+        // 2. Missing any single required SSE4.2/POPCNT bit -> sse42==false, avx2==false
+        for (uint32_t bit : {kSse3, kSsse3, kSse41, kSse42, kPopcnt})
+        {
+            c = abpfor::detail::parseX86CpuCaps(7u, kFullLeaf1 & ~bit, 0x6u, kAvx2Bit, 0x80000001u, kLzcntBit);
+            check(!c.sse42 && !c.avx2, "parseX86CpuCaps missing SSE4.2/POPCNT bit disables SSE4.2 & AVX2");
+        }
+
+        // 3. Full SSE4.2 + POPCNT, missing OSXSAVE -> sse42 only
+        c = abpfor::detail::parseX86CpuCaps(7u, kAllSse42 | kAvx, 0x6u, kAvx2Bit, 0x80000001u, kLzcntBit);
+        check(c.sse42 && !c.avx2, "parseX86CpuCaps missing OSXSAVE falls back to sse42");
+
+        // 4. Missing AVX bit -> sse42 only
+        c = abpfor::detail::parseX86CpuCaps(7u, kAllSse42 | kOsxsave, 0x6u, kAvx2Bit, 0x80000001u, kLzcntBit);
+        check(c.sse42 && !c.avx2, "parseX86CpuCaps missing AVX falls back to sse42");
+
+        // 5. OSXSAVE+AVX set, but OS did NOT enable YMM in XCR0 (XCR0 == 0x2 or 0x4) -> sse42 only
+        c = abpfor::detail::parseX86CpuCaps(7u, kFullLeaf1, 0x2u, kAvx2Bit, 0x80000001u, kLzcntBit);
+        check(c.sse42 && !c.avx2, "parseX86CpuCaps XCR0 without YMM falls back to sse42");
+        c = abpfor::detail::parseX86CpuCaps(7u, kFullLeaf1, 0x4u, kAvx2Bit, 0x80000001u, kLzcntBit);
+        check(c.sse42 && !c.avx2, "parseX86CpuCaps XCR0 without XMM falls back to sse42");
+
+        // 6. maxLeaf < 7 -> sse42 only
+        c = abpfor::detail::parseX86CpuCaps(6u, kFullLeaf1, 0x6u, kAvx2Bit, 0x80000001u, kLzcntBit);
+        check(c.sse42 && !c.avx2, "parseX86CpuCaps maxLeaf<7 falls back to sse42");
+
+        // 7. Leaf 7 lacks AVX2 bit -> sse42 only
+        c = abpfor::detail::parseX86CpuCaps(7u, kFullLeaf1, 0x6u, 0u, 0x80000001u, kLzcntBit);
+        check(c.sse42 && !c.avx2, "parseX86CpuCaps leaf7 without AVX2 falls back to sse42");
+
+        // 8. extMaxLeaf < 0x80000001 or lacks ABM/LZCNT bit -> sse42 only (AVX2 TUs emit lzcnt!)
+        c = abpfor::detail::parseX86CpuCaps(7u, kFullLeaf1, 0x6u, kAvx2Bit, 0x80000000u, kLzcntBit);
+        check(c.sse42 && !c.avx2, "parseX86CpuCaps extMaxLeaf<0x80000001 falls back to sse42");
+        c = abpfor::detail::parseX86CpuCaps(7u, kFullLeaf1, 0x6u, kAvx2Bit, 0x80000001u, 0u);
+        check(c.sse42 && !c.avx2, "parseX86CpuCaps missing ABM/LZCNT falls back to sse42");
+
+        // 9. All bits present -> both sse42 and avx2 enabled
+        c = abpfor::detail::parseX86CpuCaps(7u, kFullLeaf1, 0xE6u, kAvx2Bit, 0x80000008u, kLzcntBit);
+        check(c.sse42 && c.avx2 && !c.neon, "parseX86CpuCaps full AVX2+LZCNT enables avx2");
+    }
+
 #if ABPFOR_ENABLE_X86_64_ISA
     check(abpfor::detail::compiledBackendCount() == 3, "x86-64 must compile all 3 backends (scalar, sse42, avx2)");
     check(abpfor::detail::compiledBackendAt(3) == nullptr, "compiledBackendAt out-of-range returns nullptr");

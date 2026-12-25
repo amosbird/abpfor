@@ -33,61 +33,48 @@ inline uint64_t readXcr0() noexcept
 
 CpuCaps detectCpuCaps() noexcept
 {
-    CpuCaps caps{};
-
 #if ABPFOR_TARGET_X86_64
-    const unsigned maxLeaf = __get_cpuid_max(0, nullptr);
-    if (maxLeaf >= 1)
+    const uint32_t maxLeaf = __get_cpuid_max(0, nullptr);
+    uint32_t leaf1Ecx = 0;
+    uint64_t xcr0 = 0;
+    uint32_t leaf7Ebx = 0;
+    uint32_t extMaxLeaf = 0;
+    uint32_t ext1Ecx = 0;
+
+    if (maxLeaf >= 1u)
     {
         unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
         __cpuid(1, eax, ebx, ecx, edx);
+        leaf1Ecx = ecx;
 
-        constexpr unsigned kBitSse3 = 1u << 0;
-        constexpr unsigned kBitSsse3 = 1u << 9;
-        constexpr unsigned kBitSse41 = 1u << 19;
-        constexpr unsigned kBitSse42 = 1u << 20;
-        constexpr unsigned kBitPopcnt = 1u << 23;
-        constexpr unsigned kBitOsxsave = 1u << 27;
-        constexpr unsigned kBitAvx = 1u << 28;
+        // Only execute xgetbv when OSXSAVE (ECX bit 27) is set, otherwise xgetbv raises SIGILL.
+        if ((leaf1Ecx & (1u << 27)) != 0u) xcr0 = readXcr0();
 
-        constexpr unsigned kSse42Required = kBitSse3 | kBitSsse3 | kBitSse41 | kBitSse42 | kBitPopcnt;
-        const bool hasOsxsave = (ecx & kBitOsxsave) != 0;
-        const bool hasAvx = (ecx & kBitAvx) != 0;
-
-        caps.sse42 = (ecx & kSse42Required) == kSse42Required;
-
-        if (caps.sse42 && hasOsxsave && hasAvx && maxLeaf >= 7)
+        if (maxLeaf >= 7u)
         {
-            const uint64_t xcr0 = readXcr0();
-            const bool osYmmEnabled = (xcr0 & 0x6u) == 0x6u; // XMM (bit 1) + YMM (bit 2)
-            if (osYmmEnabled)
-            {
-                unsigned eax7 = 0, ebx7 = 0, ecx7 = 0, edx7 = 0;
-                __cpuid_count(7, 0, eax7, ebx7, ecx7, edx7);
-                constexpr unsigned kBitAvx2 = 1u << 5;
-                const bool hasAvx2 = (ebx7 & kBitAvx2) != 0;
+            unsigned eax7 = 0, ebx7 = 0, ecx7 = 0, edx7 = 0;
+            __cpuid_count(7, 0, eax7, ebx7, ecx7, edx7);
+            leaf7Ebx = ebx7;
+        }
 
-                // AVX2 backend TUs are compiled with -mavx2 -mlzcnt -mpopcnt, so
-                // also verify ABM/LZCNT (extended leaf 0x80000001, ECX bit 5).
-                bool hasLzcnt = false;
-                if (__get_cpuid_max(0x80000000u, nullptr) >= 0x80000001u)
-                {
-                    unsigned eaxE = 0, ebxE = 0, ecxE = 0, edxE = 0;
-                    __cpuid(0x80000001u, eaxE, ebxE, ecxE, edxE);
-                    constexpr unsigned kBitLzcnt = 1u << 5;
-                    hasLzcnt = (ecxE & kBitLzcnt) != 0;
-                }
-
-                caps.avx2 = hasAvx2 && hasLzcnt;
-            }
+        extMaxLeaf = __get_cpuid_max(0x80000000u, nullptr);
+        if (extMaxLeaf >= 0x80000001u)
+        {
+            unsigned eaxE = 0, ebxE = 0, ecxE = 0, edxE = 0;
+            __cpuid(0x80000001u, eaxE, ebxE, ecxE, edxE);
+            ext1Ecx = ecxE;
         }
     }
+
+    return parseX86CpuCaps(maxLeaf, leaf1Ecx, xcr0, leaf7Ebx, extMaxLeaf, ext1Ecx);
 #elif ABPFOR_TARGET_ARM64
     // AdvSIMD (NEON) is mandatory in ARMv8-A / AArch64.
+    CpuCaps caps{};
     caps.neon = true;
-#endif
-
     return caps;
+#else
+    return CpuCaps{};
+#endif
 }
 
 const CpuCaps& getCpuCaps() noexcept
@@ -268,6 +255,34 @@ const UnpackDelta64Fn* g_active_unpack_delta64_table = unpack_delta64_table_scal
 } // namespace bitops
 
 const BackendVTable* g_active_vtable = &kInitVTable;
+
+CpuCaps parseX86CpuCaps(uint32_t maxLeaf, uint32_t leaf1Ecx, uint64_t xcr0, uint32_t leaf7Ebx,
+                        uint32_t extMaxLeaf, uint32_t ext1Ecx) noexcept
+{
+    CpuCaps caps{};
+    if (maxLeaf < 1u) return caps;
+
+    constexpr uint32_t kBitSse3 = 1u << 0;
+    constexpr uint32_t kBitSsse3 = 1u << 9;
+    constexpr uint32_t kBitSse41 = 1u << 19;
+    constexpr uint32_t kBitSse42 = 1u << 20;
+    constexpr uint32_t kBitPopcnt = 1u << 23;
+    constexpr uint32_t kBitOsxsave = 1u << 27;
+    constexpr uint32_t kBitAvx = 1u << 28;
+    constexpr uint32_t kSse42Required = kBitSse3 | kBitSsse3 | kBitSse41 | kBitSse42 | kBitPopcnt;
+
+    caps.sse42 = (leaf1Ecx & kSse42Required) == kSse42Required;
+
+    const bool hasOsxsave = (leaf1Ecx & kBitOsxsave) != 0u;
+    const bool hasAvx = (leaf1Ecx & kBitAvx) != 0u;
+    const bool osYmmEnabled = (xcr0 & 0x6u) == 0x6u; // XMM (bit 1) + YMM (bit 2)
+    const bool hasAvx2 = (maxLeaf >= 7u) && ((leaf7Ebx & (1u << 5)) != 0u);
+    // AVX2 backend TUs are compiled with -mavx2 -mlzcnt -mpopcnt, so require ABM/LZCNT too.
+    const bool hasLzcnt = (extMaxLeaf >= 0x80000001u) && ((ext1Ecx & (1u << 5)) != 0u);
+
+    caps.avx2 = caps.sse42 && hasOsxsave && hasAvx && osYmmEnabled && hasAvx2 && hasLzcnt;
+    return caps;
+}
 
 const BackendVTable& selectBackendForCaps(const CpuCaps& caps) noexcept
 {

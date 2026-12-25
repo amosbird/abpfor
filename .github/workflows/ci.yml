@@ -1,0 +1,228 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  x86_64:
+    name: x86-64 (Clang + Sanitizers + QEMU 3-tier Dispatch + Coverage)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang, Ninja, and QEMU user-mode
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            clang-18 llvm-18 lld-18 ninja-build cmake qemu-user
+
+      - name: Build & test Debug, RelWithDebInfo, and Release (-Werror)
+        run: |
+          for cfg in Debug RelWithDebInfo Release; do
+            cmake -S . -B "build_${cfg}" -G Ninja \
+              -DCMAKE_CXX_COMPILER=clang++-18 \
+              -DCMAKE_BUILD_TYPE="${cfg}" \
+              -DCMAKE_CXX_FLAGS="-Werror" \
+              -DABPFOR_BUILD_TESTS=ON
+            cmake --build "build_${cfg}"
+            ctest --test-dir "build_${cfg}" --output-on-failure
+          done
+
+      - name: Audit COMDAT isolation, ISA isolation, and .o debug size
+        run: |
+          set -euo pipefail
+          WEAK=$(llvm-nm-18 -C --defined-only build_RelWithDebInfo/libabpfor.a \
+            | { grep -E " [WV] " || true; } \
+            | { grep -vE "pack64_b|unpack64_b|unpack_delta64_b|abpfor::isa::|__clang_call_terminate|DW\.ref\.__gxx_personality_v0" || true; } \
+            | wc -l)
+          echo "Unexpected COMDAT weak symbols: ${WEAK}"
+          test "${WEAK}" -eq 0
+
+          for f in build_RelWithDebInfo/CMakeFiles/abpfor.dir/src/*.o \
+                   build_RelWithDebInfo/CMakeFiles/abpfor.dir/src/isa/scalar_codec.cpp.o; do
+            c=$(llvm-objdump-18 -d "$f" | { grep -cE "\b(vmov|vpadd|vpor|vpand|vpxor|lzcnt|popcnt|ymm[0-9]|zmm[0-9])\b" || true; })
+            if [ "$c" -gt 0 ]; then echo "ISA LEAK in baseline TU $f: $c"; exit 1; fi
+          done
+          for f in build_RelWithDebInfo/CMakeFiles/abpfor.dir/src/isa/x86_sse42_*.o; do
+            c=$(llvm-objdump-18 -d "$f" | { grep -cE "\b(vmov|vpadd|vpor|vpand|vpxor|lzcnt|ymm[0-9]|zmm[0-9])\b" || true; })
+            if [ "$c" -gt 0 ]; then echo "ISA LEAK in SSE4.2 TU $f: $c"; exit 1; fi
+          done
+
+          MAX_OBJ=$(stat -c '%s' build_RelWithDebInfo/CMakeFiles/abpfor.dir/src/*.o \
+            build_RelWithDebInfo/CMakeFiles/abpfor.dir/src/isa/*.o | sort -nr | head -1)
+          echo "Max RelWithDebInfo .o size: ${MAX_OBJ} bytes"
+          test "${MAX_OBJ}" -le 12582912
+
+      - name: ASan + UBSan (18/18 tests + exhaustive sweep)
+        run: |
+          cmake -S . -B build_asan -G Ninja \
+            -DCMAKE_CXX_COMPILER=clang++-18 -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -Werror" \
+            -DABPFOR_BUILD_TESTS=ON
+          cmake --build build_asan
+          ctest --test-dir build_asan --output-on-failure
+          clang++-18 -std=c++20 -O2 -g -fsanitize=address,undefined -fno-sanitize-recover=all -pthread \
+            -Wall -Wextra -Werror -Iinclude -Isrc fuzz/soak_abpfor.cpp build_asan/libabpfor.a -o build_asan/soak_asan
+          ./build_asan/soak_asan --exhaustive --soak --threads 4 --seconds 10
+
+      - name: MSan (uninitialized read check)
+        run: |
+          cmake -S . -B build_msan -G Ninja \
+            -DCMAKE_CXX_COMPILER=clang++-18 -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_CXX_FLAGS="-fsanitize=memory -fsanitize-memory-track-origins=2 -fno-omit-frame-pointer -Werror" \
+            -DABPFOR_BUILD_TESTS=OFF
+          cmake --build build_msan --target abpfor
+          clang++-18 -std=c++20 -O2 -g -fsanitize=memory -fsanitize-memory-track-origins=2 -pthread \
+            -Wall -Wextra -Werror -Iinclude -Isrc tests/test_production_integrity.cpp build_msan/libabpfor.a -o build_msan/test_prod_msan
+          ./build_msan/test_prod_msan
+          clang++-18 -std=c++20 -O2 -g -fsanitize=memory -fsanitize-memory-track-origins=2 -pthread \
+            -Wall -Wextra -Werror -Iinclude -Isrc fuzz/soak_abpfor.cpp build_msan/libabpfor.a -o build_msan/soak_msan
+          ./build_msan/soak_msan --exhaustive --soak --threads 4 --seconds 10
+
+      - name: TSan (16-thread dynamic dispatch & codec concurrency)
+        run: |
+          cmake -S . -B build_tsan -G Ninja \
+            -DCMAKE_CXX_COMPILER=clang++-18 -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer -Werror" \
+            -DABPFOR_BUILD_TESTS=ON
+          cmake --build build_tsan --target test_dispatch test_production_integrity
+          ./build_tsan/test_dispatch
+          ./build_tsan/test_production_integrity
+
+      - name: QEMU 3-tier dynamic dispatch (AVX2 + Nehalem SSE4.2 + qemu64 Scalar) & llvm-cov
+        run: |
+          set -euo pipefail
+          cmake -S . -B build_cov -G Ninja \
+            -DCMAKE_CXX_COMPILER=clang++-18 -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_CXX_FLAGS="-fprofile-instr-generate -fcoverage-mapping -Werror" \
+            -DABPFOR_BUILD_TESTS=ON
+          cmake --build build_cov
+          clang++-18 -std=c++20 -O2 -g -fprofile-instr-generate -fcoverage-mapping -pthread \
+            -Wall -Wextra -Werror -Iinclude -Isrc fuzz/soak_abpfor.cpp build_cov/libabpfor.a -o build_cov/soak_cov
+
+          mkdir -p prof_x86
+          LLVM_PROFILE_FILE="prof_x86/native_%m_%p.profraw" ctest --test-dir build_cov --output-on-failure
+          LLVM_PROFILE_FILE="prof_x86/soak_%m_%p.profraw" ./build_cov/soak_cov --exhaustive --soak --threads 4 --seconds 5
+
+          for t in build_cov/test_*; do
+            [ -x "$t" ] && [ -f "$t" ] || continue
+            out=$(LLVM_PROFILE_FILE="prof_x86/nehalem_%m_%p.profraw" qemu-x86_64 -cpu Nehalem "$t")
+            if [ "$(basename "$t")" = "test_dispatch" ]; then
+              echo "$out" | grep -q "Active backend: sse42"
+            fi
+          done
+
+          for t in build_cov/test_*; do
+            [ -x "$t" ] && [ -f "$t" ] || continue
+            out=$(LLVM_PROFILE_FILE="prof_x86/qemu64_%m_%p.profraw" qemu-x86_64 -cpu qemu64 "$t")
+            if [ "$(basename "$t")" = "test_dispatch" ]; then
+              echo "$out" | grep -q "Active backend: scalar"
+            fi
+          done
+
+          llvm-profdata-18 merge -sparse prof_x86/*.profraw -o prof_x86/x86.profdata
+          OBJS=(build_cov/soak_cov)
+          for t in build_cov/test_*; do [ -x "$t" ] && [ -f "$t" ] && OBJS+=(-object "$t"); done
+          llvm-cov-18 report "${OBJS[@]}" -instr-profile=prof_x86/x86.profdata src/ include/
+
+          ./build_Release/test_production_integrity --export-wire wire_x86_64.bin
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wire-x86_64
+          path: wire_x86_64.bin
+
+  aarch64:
+    name: AArch64 NEON Native (Clang + Sanitizers + Coverage)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang and Ninja
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            clang-18 llvm-18 lld-18 ninja-build cmake
+
+      - name: Build & test Debug, RelWithDebInfo, and Release (-Werror)
+        run: |
+          for cfg in Debug RelWithDebInfo Release; do
+            cmake -S . -B "build_${cfg}" -G Ninja \
+              -DCMAKE_CXX_COMPILER=clang++-18 \
+              -DCMAKE_BUILD_TYPE="${cfg}" \
+              -DCMAKE_CXX_FLAGS="-Werror" \
+              -DABPFOR_BUILD_TESTS=ON
+            cmake --build "build_${cfg}"
+            ctest --test-dir "build_${cfg}" --output-on-failure
+          done
+
+      - name: ASan + UBSan (all ARM64 tests + NEON kernels + soak)
+        run: |
+          cmake -S . -B build_asan -G Ninja \
+            -DCMAKE_CXX_COMPILER=clang++-18 -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -Werror" \
+            -DABPFOR_BUILD_TESTS=ON
+          cmake --build build_asan
+          ctest --test-dir build_asan --output-on-failure
+          clang++-18 -std=c++20 -O2 -g -fsanitize=address,undefined -fno-sanitize-recover=all -pthread \
+            -Wall -Wextra -Werror -Iinclude -Isrc fuzz/soak_abpfor.cpp build_asan/libabpfor.a -o build_asan/soak_asan
+          ./build_asan/soak_asan --exhaustive --soak --threads 4 --seconds 10
+
+      - name: TSan (16-thread ARM64 weak memory model concurrency check)
+        run: |
+          cmake -S . -B build_tsan -G Ninja \
+            -DCMAKE_CXX_COMPILER=clang++-18 -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer -Werror" \
+            -DABPFOR_BUILD_TESTS=ON
+          cmake --build build_tsan --target test_dispatch test_production_integrity
+          ./build_tsan/test_dispatch
+          ./build_tsan/test_production_integrity
+
+      - name: Native ARM64 llvm-cov report & wire export
+        run: |
+          set -euo pipefail
+          cmake -S . -B build_cov -G Ninja \
+            -DCMAKE_CXX_COMPILER=clang++-18 -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_CXX_FLAGS="-fprofile-instr-generate -fcoverage-mapping -Werror" \
+            -DABPFOR_BUILD_TESTS=ON
+          cmake --build build_cov
+          clang++-18 -std=c++20 -O2 -g -fprofile-instr-generate -fcoverage-mapping -pthread \
+            -Wall -Wextra -Werror -Iinclude -Isrc fuzz/soak_abpfor.cpp build_cov/libabpfor.a -o build_cov/soak_cov
+
+          mkdir -p prof_arm64
+          LLVM_PROFILE_FILE="prof_arm64/tests_%m_%p.profraw" ctest --test-dir build_cov --output-on-failure
+          LLVM_PROFILE_FILE="prof_arm64/soak_%m_%p.profraw" ./build_cov/soak_cov --exhaustive --soak --threads 4 --seconds 5
+
+          llvm-profdata-18 merge -sparse prof_arm64/*.profraw -o prof_arm64/arm64.profdata
+          OBJS=(build_cov/soak_cov)
+          for t in build_cov/test_*; do [ -x "$t" ] && [ -f "$t" ] && OBJS+=(-object "$t"); done
+          llvm-cov-18 report "${OBJS[@]}" -instr-profile=prof_arm64/arm64.profdata src/ include/
+
+          ./build_Release/test_production_integrity --export-wire wire_aarch64.bin
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wire-aarch64
+          path: wire_aarch64.bin
+
+  cross_arch_wire:
+    name: Cross-Arch Wire Byte-Identity Gate (x86-64 == AArch64)
+    needs: [x86_64, aarch64]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: wire-x86_64
+      - uses: actions/download-artifact@v4
+        with:
+          name: wire-aarch64
+      - name: Verify x86-64 AVX2 and AArch64 NEON produce byte-for-byte identical wire format
+        run: |
+          cmp wire_x86_64.bin wire_aarch64.bin
+          echo "PASS: x86-64 and AArch64 wire corpora are byte-for-byte identical ($(wc -c < wire_x86_64.bin) bytes)!"

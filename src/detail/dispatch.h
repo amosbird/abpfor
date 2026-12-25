@@ -128,6 +128,11 @@ struct CpuCaps
     bool neon = false;
 };
 
+// Pure x86-64 CPUID bit parser (exposed for exhaustive unit testing of all
+// CPUID/XCR0/OSXSAVE/LZCNT combinations without needing physical legacy CPUs).
+CpuCaps parseX86CpuCaps(uint32_t maxLeaf, uint32_t leaf1Ecx, uint64_t xcr0, uint32_t leaf7Ebx,
+                        uint32_t extMaxLeaf, uint32_t ext1Ecx) noexcept;
+
 // Pure backend-selection policy given detected or simulated CPU capabilities.
 const BackendVTable& selectBackendForCaps(const CpuCaps& caps) noexcept;
 
