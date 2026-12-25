@@ -14,6 +14,15 @@
 
 #include <immintrin.h>
 
+#ifndef ABPFOR_MSAN_ENABLED
+#if defined(__has_feature)
+#if __has_feature(memory_sanitizer)
+#include <sanitizer/msan_interface.h>
+#define ABPFOR_MSAN_ENABLED 1
+#endif
+#endif
+#endif
+
 #ifndef ABPFOR_SIMD_NS
 #define ABPFOR_SIMD_NS abpfor
 #endif
@@ -121,15 +130,24 @@ template <unsigned B, unsigned G, unsigned MaxG, int LoadedIdx, bool Delta, bool
             const uint64_t bmpWord = (G < 16) ? bitmap[0] : bitmap[1];
             const unsigned nibble = static_cast<unsigned>((bmpWord >> ((G % 16) * 4)) & 0xFu);
 
-            // Load contiguous residuals, scatter to correct lanes via LUT
+            // Load 4 contiguous residuals branchlessly; unused lanes are zeroed by pshufb (-1 mask bytes).
+            // In-bounds proof: across groups 0..G-1, pex advances by at most 4*G <= 4*31 = 124,
+            // so _mm_loadu_si128(pex) never reads past residuals[127].
+            const unsigned cnt = static_cast<unsigned>(__builtin_popcount(nibble));
             __m128i exc = _mm_loadu_si128(reinterpret_cast<const __m128i*>(pex));
             __m128i exc_shifted = _mm_slli_epi32(exc, B);
             __m128i shufMask = _mm_load_si128(reinterpret_cast<const __m128i*>(detail::kScatterLUT[nibble]));
             __m128i scattered = _mm_shuffle_epi8(exc_shifted, shufMask);
+#ifdef ABPFOR_MSAN_ENABLED
+            // Verify every residual lane actually consumed by kScatterLUT[nibble] is initialized,
+            // then clear older Clang MSan (<= 17) conservative over-taint from pshufb's -1 zeroed lanes.
+            __msan_check_mem_is_initialized(pex, cnt * sizeof(uint32_t));
+            __msan_unpoison(&scattered, sizeof(scattered));
+#endif
 
             ov = _mm_add_epi32(ov, scattered);
 
-            pex += __builtin_popcount(nibble);
+            pex += cnt;
         }
 
         // --- Step 3: Prefix sum (delta-1 decode) ---

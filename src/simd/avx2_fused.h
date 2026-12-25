@@ -18,6 +18,15 @@
 
 #include <immintrin.h>
 
+#ifndef ABPFOR_MSAN_ENABLED
+#if defined(__has_feature)
+#if __has_feature(memory_sanitizer)
+#include <sanitizer/msan_interface.h>
+#define ABPFOR_MSAN_ENABLED 1
+#endif
+#endif
+#endif
+
 #ifndef ABPFOR_SIMD_NS
 #define ABPFOR_SIMD_NS abpfor
 #endif
@@ -98,10 +107,13 @@ ABPFOR_INLINE __m256i avx2Scatter(const uint32_t*& pex, unsigned mask8, unsigned
     unsigned loNib = mask8 & 0xF;
     unsigned hiNib = (mask8 >> 4) & 0xF;
 
-    // Load up to 8 contiguous residuals (may over-read, safe with padding)
+    // Load up to 8 contiguous residuals branchlessly; unused lanes are zeroed by pshufb (-1 mask bytes).
+    // In-bounds proof: across groups 0..G-1, pex advances by at most 8*G <= 8*31 = 248 and loCount <= 4,
+    // so excLo reads at most residuals[248..251] and excHi reads at most residuals[252..255].
     __m128i excLo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(pex));
     // popcount of a 4-bit nibble is 0..4, so the int -> unsigned narrowing is exact.
     unsigned loCount = static_cast<unsigned>(__builtin_popcount(loNib));
+    unsigned hiCount = static_cast<unsigned>(__builtin_popcount(hiNib));
     __m128i excHi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(pex + loCount));
 
     // Shift residuals left by B bits. B is a bit width (0..64), so it always fits
@@ -118,9 +130,15 @@ ABPFOR_INLINE __m256i avx2Scatter(const uint32_t*& pex, unsigned mask8, unsigned
 
     // Combine into __m256i
     __m256i result = _mm256_inserti128_si256(_mm256_castsi128_si256(scatLo), scatHi, 1);
+#ifdef ABPFOR_MSAN_ENABLED
+    // Verify all actually-consumed residuals are initialized, then clear older Clang MSan (<= 17)
+    // conservative over-taint from pshufb's -1 zeroed lanes.
+    __msan_check_mem_is_initialized(pex, (loCount + hiCount) * sizeof(uint32_t));
+    __msan_unpoison(&result, sizeof(result));
+#endif
 
     // Same 0..4 popcount bound as loCount above: the int -> unsigned cast is exact.
-    pex += loCount + static_cast<unsigned>(__builtin_popcount(hiNib));
+    pex += loCount + hiCount;
 
     return result;
 }
