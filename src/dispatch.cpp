@@ -21,13 +21,6 @@ namespace abpfor::detail
 namespace
 {
 
-struct CpuCaps
-{
-    bool sse42 = false;
-    bool avx2 = false;
-    bool neon = false;
-};
-
 #if ABPFOR_TARGET_X86_64
 inline uint64_t readXcr0() noexcept
 {
@@ -105,16 +98,7 @@ const CpuCaps& getCpuCaps() noexcept
 
 const BackendVTable& selectBestBackend() noexcept
 {
-    const CpuCaps& caps = getCpuCaps();
-#if ABPFOR_ENABLE_X86_64_ISA
-    if (caps.avx2) return avx2VTable();
-    if (caps.sse42) return sse42VTable();
-#elif ABPFOR_ENABLE_ARM64_ISA
-    if (caps.neon) return neonVTable();
-#else
-    (void)caps;
-#endif
-    return scalarVTable();
+    return selectBackendForCaps(getCpuCaps());
 }
 
 // Self-initializing thunk table so calls made during pre-main static
@@ -284,6 +268,19 @@ const UnpackDelta64Fn* g_active_unpack_delta64_table = unpack_delta64_table_scal
 } // namespace bitops
 
 const BackendVTable* g_active_vtable = &kInitVTable;
+
+const BackendVTable& selectBackendForCaps(const CpuCaps& caps) noexcept
+{
+#if ABPFOR_ENABLE_X86_64_ISA
+    if (caps.avx2) return avx2VTable();
+    if (caps.sse42) return sse42VTable();
+#elif ABPFOR_ENABLE_ARM64_ISA
+    if (caps.neon) return neonVTable();
+#else
+    (void)caps;
+#endif
+    return scalarVTable();
+}
 
 const BackendVTable& resolveActiveVTable() noexcept
 {

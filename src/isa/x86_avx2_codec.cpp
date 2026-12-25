@@ -70,50 +70,51 @@ struct Avx2Traits
     {
         if constexpr (std::is_same_v<T, uint32_t>)
         {
-            if (n % 32 == 0 && n <= 256)
+            // Avx2Traits is only instantiated for full interleaved blocks (n == 128 or 256).
+            const __m256i sign = _mm256_set1_epi32(static_cast<int>(0x80000000u));
+            const __m256i lim = _mm256_set1_epi32(static_cast<int>(baseMask ^ 0x80000000u));
+            const unsigned nw = n / 32;
+
+            uint32_t maskWords[8];
+            __m256i acc = _mm256_setzero_si256();
+            for (unsigned w = 0; w < nw; ++w)
             {
-                const __m256i sign = _mm256_set1_epi32(static_cast<int>(0x80000000u));
-                const __m256i lim = _mm256_set1_epi32(static_cast<int>(baseMask ^ 0x80000000u));
-                const unsigned nw = n / 32;
-
-                uint32_t maskWords[8];
-                __m256i acc = _mm256_setzero_si256();
-                for (unsigned w = 0; w < nw; ++w)
+                uint32_t m = 0;
+                for (unsigned j = 0; j < 4; ++j)
                 {
-                    uint32_t m = 0;
-                    for (unsigned j = 0; j < 4; ++j)
-                    {
-                        __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + w * 32 + j * 8));
-                        __m256i gt = _mm256_cmpgt_epi32(_mm256_xor_si256(v, sign), lim);
-                        acc = _mm256_or_si256(acc, _mm256_and_si256(v, gt));
-                        m |= static_cast<uint32_t>(_mm256_movemask_ps(_mm256_castsi256_ps(gt))) << (j * 8);
-                    }
-                    maskWords[w] = m;
+                    __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + w * 32 + j * 8));
+                    __m256i gt = _mm256_cmpgt_epi32(_mm256_xor_si256(v, sign), lim);
+                    acc = _mm256_or_si256(acc, _mm256_and_si256(v, gt));
+                    m |= static_cast<uint32_t>(_mm256_movemask_ps(_mm256_castsi256_ps(gt))) << (j * 8);
                 }
-
-                alignas(32) uint32_t lanes[8];
-                _mm256_store_si256(reinterpret_cast<__m256i*>(lanes), acc);
-                uint32_t orAcc = 0;
-                for (unsigned k = 0; k < 8; ++k) orAcc |= lanes[k];
-
-                unsigned oc = 0;
-                for (unsigned w = 0; w < nw; ++w)
-                {
-                    uint32_t m = maskWords[w];
-                    while (m)
-                    {
-                        unsigned idx = w * 32 + static_cast<unsigned>(__builtin_ctz(m));
-                        positions[oc] = static_cast<uint8_t>(idx);
-                        residuals[oc] = in[idx] >> b;
-                        ++oc;
-                        m &= m - 1;
-                    }
-                }
-                orOutliers = orAcc;
-                return oc;
+                maskWords[w] = m;
             }
+
+            alignas(32) uint32_t lanes[8];
+            _mm256_store_si256(reinterpret_cast<__m256i*>(lanes), acc);
+            uint32_t orAcc = 0;
+            for (unsigned k = 0; k < 8; ++k) orAcc |= lanes[k];
+
+            unsigned oc = 0;
+            for (unsigned w = 0; w < nw; ++w)
+            {
+                uint32_t m = maskWords[w];
+                while (m)
+                {
+                    unsigned idx = w * 32 + static_cast<unsigned>(__builtin_ctz(m));
+                    positions[oc] = static_cast<uint8_t>(idx);
+                    residuals[oc] = in[idx] >> b;
+                    ++oc;
+                    m &= m - 1;
+                }
+            }
+            orOutliers = orAcc;
+            return oc;
         }
-        return DefaultCodecHelpersT<Avx2Traits>::collectOutliers(in, n, b, baseMask, positions, residuals, orOutliers);
+        else
+        {
+            return DefaultCodecHelpersT<Avx2Traits>::collectOutliers(in, n, b, baseMask, positions, residuals, orOutliers);
+        }
     }
 
     template <typename T>
@@ -121,20 +122,19 @@ struct Avx2Traits
     {
         if constexpr (std::is_same_v<T, uint32_t>)
         {
-            if (n % 8 == 0)
+            __m256i v = _mm256_add_epi32(_mm256_set1_epi32(static_cast<int>(start)),
+                                         _mm256_setr_epi32(1, 2, 3, 4, 5, 6, 7, 8));
+            const __m256i step = _mm256_set1_epi32(8);
+            for (unsigned i = 0; i < n; i += 8)
             {
-                __m256i v = _mm256_add_epi32(_mm256_set1_epi32(static_cast<int>(start)),
-                                             _mm256_setr_epi32(1, 2, 3, 4, 5, 6, 7, 8));
-                const __m256i step = _mm256_set1_epi32(8);
-                for (unsigned i = 0; i < n; i += 8)
-                {
-                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + i), v);
-                    v = _mm256_add_epi32(v, step);
-                }
-                return;
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + i), v);
+                v = _mm256_add_epi32(v, step);
             }
         }
-        DefaultCodecHelpersT<Avx2Traits>::fillRamp(out, n, start);
+        else
+        {
+            DefaultCodecHelpersT<Avx2Traits>::fillRamp(out, n, start);
+        }
     }
 
     static ABPFOR_NOINLINE size_t encodeBitmapI8Full32(const uint32_t* in, uint8_t* out, unsigned b)

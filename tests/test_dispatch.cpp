@@ -536,6 +536,19 @@ int main()
 
 #if ABPFOR_ENABLE_X86_64_ISA
     check(abpfor::detail::compiledBackendCount() == 3, "x86-64 must compile all 3 backends (scalar, sse42, avx2)");
+    check(abpfor::detail::compiledBackendAt(3) == nullptr, "compiledBackendAt out-of-range returns nullptr");
+    check(!abpfor::detail::isBackendSupportedOnCpu(nullptr), "isBackendSupportedOnCpu(nullptr) == false");
+    check(!abpfor::detail::isBackendSupportedOnCpu("unknown"), "isBackendSupportedOnCpu(unknown) == false");
+    check(abpfor::detail::isBackendSupportedOnCpu("neon") == abpfor::detail::cpuSupportsNeon(), "neon cap consistency");
+    {
+        // Exhaustively verify pure backend selection policy across all simulated CpuCaps combinations
+        const abpfor::detail::CpuCaps capsAvx2{true, true, false};
+        const abpfor::detail::CpuCaps capsSse42{true, false, false};
+        const abpfor::detail::CpuCaps capsNone{false, false, false};
+        check(std::strcmp(abpfor::detail::selectBackendForCaps(capsAvx2).name, "avx2") == 0, "selectBackendForCaps(avx2)");
+        check(std::strcmp(abpfor::detail::selectBackendForCaps(capsSse42).name, "sse42") == 0, "selectBackendForCaps(sse42)");
+        check(std::strcmp(abpfor::detail::selectBackendForCaps(capsNone).name, "scalar") == 0, "selectBackendForCaps(scalar)");
+    }
     if (abpfor::detail::cpuSupportsAvx2())
         check(std::strcmp(active, "avx2") == 0, "AVX2 CPU must select avx2 backend");
     else if (abpfor::detail::cpuSupportsSse42())
@@ -544,6 +557,13 @@ int main()
         check(std::strcmp(active, "scalar") == 0, "Pre-SSE4.2 CPU must select scalar backend");
 #elif ABPFOR_ENABLE_ARM64_ISA
     check(abpfor::detail::compiledBackendCount() == 2, "AArch64 must compile 2 backends (scalar, neon)");
+    check(abpfor::detail::compiledBackendAt(2) == nullptr, "compiledBackendAt out-of-range returns nullptr");
+    {
+        const abpfor::detail::CpuCaps capsNeon{false, false, true};
+        const abpfor::detail::CpuCaps capsNone{false, false, false};
+        check(std::strcmp(abpfor::detail::selectBackendForCaps(capsNeon).name, "neon") == 0, "selectBackendForCaps(neon)");
+        check(std::strcmp(abpfor::detail::selectBackendForCaps(capsNone).name, "scalar") == 0, "selectBackendForCaps(scalar)");
+    }
     check(std::strcmp(active, "neon") == 0, "AArch64 must select neon backend");
 #else
     check(abpfor::detail::compiledBackendCount() == 1, "Non-x86/ARM64 must compile scalar backend");

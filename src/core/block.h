@@ -8,7 +8,7 @@
 //     type=00  bitpack only
 //     type=01  bitmap outliers (byte 1 = pb)
 //     type=10  sparse outliers (byte 1 = pb, byte 2 = outlierCount)
-//     type=11  special: b=0 constant, b=1 raw, b=2 all-zeros
+//     type=11  special: b=0 all-zeros, b=1..62 constant (ceil(b/8) bytes LE), b=63 raw
 
 #include "bits.h"
 #include "cost.h"
@@ -94,20 +94,21 @@ template <typename T> static size_t encodeBlock(const T* in, unsigned n, uint8_t
     if (eqCount == n)
     {
         unsigned b = maxBits;
-        if (b >= hdr::kRaw)
+        if constexpr (sizeof(T) == 8)
         {
-            *op++ = hdr::kSpecial | hdr::kRaw;
-            // shortcut: kRaw uses native-endian memcpy; not portable across endiannesses
-            std::memcpy(op, in, n * sizeof(T));
-            op += n * sizeof(T);
+            if (b >= hdr::kRaw)
+            {
+                *op++ = hdr::kSpecial | hdr::kRaw;
+                // shortcut: kRaw uses native-endian memcpy; not portable across endiannesses
+                std::memcpy(op, in, n * sizeof(T));
+                op += n * sizeof(T);
+                return static_cast<size_t>(op - out);
+            }
         }
-        else
-        {
-            *op++ = hdr::kSpecial | static_cast<uint8_t>(b);
-            unsigned vb = (b + 7u) >> 3;
-            storeLeBytes<T>(op, in[0], vb);
-            op += vb;
-        }
+        *op++ = hdr::kSpecial | static_cast<uint8_t>(b);
+        unsigned vb = (b + 7u) >> 3;
+        storeLeBytes<T>(op, in[0], vb);
+        op += vb;
         return static_cast<size_t>(op - out);
     }
 
@@ -265,8 +266,7 @@ static size_t decodeBlockOutliers(const uint8_t* in, unsigned n, T* out, uint8_t
         return static_cast<size_t>(ip - in);
     }
 
-    // --- Sparse outliers ---
-    if (type == hdr::kSparseOutlier)
+    // --- Sparse outliers (the only remaining outlier block type) ---
     {
         unsigned pb = *ip++;
         unsigned oc = *ip++;
@@ -282,39 +282,36 @@ static size_t decodeBlockOutliers(const uint8_t* in, unsigned n, T* out, uint8_t
         ip = unpack(ip, n, out, b);
 
         // Unpack residuals and merge at positions.
-        if (pb > 0 && oc > 0)
+        const unsigned baseBytes = packedBytes(n, b);
+        // Fast fused 64-bit load only when:
+        //   1. `pb <= 57u` (worst-case bit_off == 7, 7 + 57 == 64 fits in one uint64_t;
+        //      for uint64_t with pb >= 58, a single 64-bit load truncates top bits!), and
+        //   2. `baseBytes >= 7u` (since byte_off <= resBytes - 1, baseBytes >= 7 guarantees
+        //      every 8-byte load stays strictly inside [resPtr, resPtr + resBytes + baseBytes)
+        //      with zero trailing slack).
+        if (pb <= 57u && baseBytes >= 7u)
         {
-            const unsigned baseBytes = packedBytes(n, b);
-            // Fast fused 64-bit load only when:
-            //   1. `pb <= 57u` (worst-case bit_off == 7, 7 + 57 == 64 fits in one uint64_t;
-            //      for uint64_t with pb >= 58, a single 64-bit load truncates top bits!), and
-            //   2. `baseBytes >= 7u` (since byte_off <= resBytes - 1, baseBytes >= 7 guarantees
-            //      every 8-byte load stays strictly inside [resPtr, resPtr + resBytes + baseBytes)
-            //      with zero trailing slack).
-            if (pb <= 57u && baseBytes >= 7u)
+            T pmask;
+            if constexpr (sizeof(T) == 4) pmask = (pb >= 32u) ? ~T(0) : ((T(1) << pb) - 1);
+            else pmask = (T(1) << pb) - 1; // pb <= 57 < 64
+            for (unsigned i = 0; i < oc; ++i)
             {
-                T pmask = (pb >= sizeof(T) * 8) ? ~T(0) : ((T(1) << pb) - 1);
-                for (unsigned i = 0; i < oc; ++i)
-                {
-                    unsigned bitpos = i * pb;
-                    uint64_t w = loadu<uint64_t>(resPtr + (bitpos >> 3));
-                    T residual = static_cast<T>(w >> (bitpos & 7)) & pmask;
-                    out[positions[i]] |= residual << b;
-                }
+                unsigned bitpos = i * pb;
+                uint64_t w = loadu<uint64_t>(resPtr + (bitpos >> 3));
+                T residual = static_cast<T>(w >> (bitpos & 7)) & pmask;
+                out[positions[i]] |= residual << b;
             }
-            else
-            {
-                T residuals[256];
-                unpack(resPtr, oc, residuals, pb);
-                for (unsigned i = 0; i < oc; ++i)
-                    out[positions[i]] |= residuals[i] << b;
-            }
+        }
+        else
+        {
+            T residuals[256];
+            unpack(resPtr, oc, residuals, pb);
+            for (unsigned i = 0; i < oc; ++i)
+                out[positions[i]] |= residuals[i] << b;
         }
 
         return static_cast<size_t>(ip - in);
     }
-
-    return 0; // unreachable
 }
 
 // --- Fast path entry point: parse header, handle common cases inline,

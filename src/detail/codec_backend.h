@@ -97,8 +97,10 @@ template <typename Traits> struct CodecBackend
             {
                 alignas(32) uint32_t tmp[BS];
                 for (unsigned i = 0; i < BS; ++i) tmp[i] = static_cast<uint32_t>(in[i]);
-                if constexpr (BS == 128) return Traits::packI4(tmp, out, b);
-                else return Traits::packI8(tmp, out, b);
+                uint8_t* ret;
+                if constexpr (BS == 128) ret = Traits::packI4(tmp, out, b);
+                else ret = Traits::packI8(tmp, out, b);
+                return ret;
             }
             return pack(in, BS, out, b);
         }
@@ -153,42 +155,36 @@ template <typename Traits> struct CodecBackend
 
     // --- Out-of-line outlier decode helpers (keeps ~1 KiB scratch off fast-path stack frame) ---
 
-    template <unsigned BS, bool UseDelta, bool MinusOne>
-    static ABPFOR_NOINLINE const uint8_t* decodeBitmapOutliersU32(const uint8_t* ip, unsigned n, uint32_t* out,
-                                                                  uint32_t& carry, unsigned b)
+    template <bool UseDelta, bool MinusOne>
+    static ABPFOR_NOINLINE const uint8_t* decodeBitmapOutliersI8Full(const uint8_t* ip, uint32_t* out,
+                                                                     uint32_t& carry, unsigned b)
     {
-        constexpr unsigned Words = BS / 64;
         unsigned pb = *ip++;
-        unsigned bitmapBytes = n / 8;
-        const uint8_t* bitmapPtr = ip;
-        ip += bitmapBytes;
-
-        alignas(32) uint64_t bmp64[Words];
+        alignas(32) uint64_t bmp64[4];
         unsigned oc = 0;
-        for (unsigned w = 0; w < bitmapBytes / 8; ++w)
+        for (unsigned w = 0; w < 4; ++w)
         {
-            uint64_t word = loadu<uint64_t>(bitmapPtr + w * 8);
+            uint64_t word = loadu<uint64_t>(ip + w * 8);
             bmp64[w] = word;
             oc += static_cast<unsigned>(__builtin_popcountll(word));
         }
+        ip += 32;
 
-        alignas(32) uint32_t residuals[BS];
+        alignas(32) uint32_t residuals[256];
         ip = unpack(ip, oc, residuals, pb);
 
         if constexpr (UseDelta)
         {
             uint32_t c = carry;
-            if constexpr (BS == 128) Traits::template fusedDecodeI4<true, true, MinusOne>(ip, out, b, c, bmp64, residuals);
-            else Traits::template fusedDecodeI8<true, true, MinusOne>(ip, out, b, c, bmp64, residuals);
+            Traits::template fusedDecodeI8<true, true, MinusOne>(ip, out, b, c, bmp64, residuals);
             carry = c;
         }
         else
         {
             uint32_t d = 0;
-            if constexpr (BS == 128) Traits::template fusedDecodeI4<false, true, false>(ip, out, b, d, bmp64, residuals);
-            else Traits::template fusedDecodeI8<false, true, false>(ip, out, b, d, bmp64, residuals);
+            Traits::template fusedDecodeI8<false, true, false>(ip, out, b, d, bmp64, residuals);
         }
-        return ip + packedBytes(n, b);
+        return ip + packedBytes(256u, b);
     }
 
     template <bool UseDelta, bool MinusOne>
@@ -266,19 +262,20 @@ template <typename Traits> struct CodecBackend
 
         if (pbx == W + 2)
         {
-            if (b >= hdr::kRaw)
+            if constexpr (sizeof(T) == 8)
             {
-                *op++ = hdr::kSpecial | hdr::kRaw;
-                std::memcpy(op, in, n * sizeof(T));
-                op += n * sizeof(T);
+                if (b >= hdr::kRaw)
+                {
+                    *op++ = hdr::kSpecial | hdr::kRaw;
+                    std::memcpy(op, in, n * sizeof(T));
+                    op += n * sizeof(T);
+                    return static_cast<size_t>(op - out);
+                }
             }
-            else
-            {
-                *op++ = hdr::kSpecial | static_cast<uint8_t>(b);
-                unsigned vb = (b + 7u) >> 3;
-                storeLeBytes<T>(op, in[0], vb);
-                op += vb;
-            }
+            *op++ = hdr::kSpecial | static_cast<uint8_t>(b);
+            unsigned vb = (b + 7u) >> 3;
+            storeLeBytes<T>(op, in[0], vb);
+            op += vb;
             return static_cast<size_t>(op - out);
         }
 
@@ -422,24 +419,15 @@ template <typename Traits> struct CodecBackend
             if (type == hdr::kBitmapOutlier)
             {
                 if constexpr (BS == 128)
-                {
-                    if (n == 128)
-                        ip = decodeBitmapOutliersI4Full<UseDelta, MinusOne>(ip, out, carry, b);
-                    else
-                        ip = decodeBitmapOutliersU32<128, UseDelta, MinusOne>(ip, n, out, carry, b);
-                }
+                    ip = decodeBitmapOutliersI4Full<UseDelta, MinusOne>(ip, out, carry, b);
                 else
-                {
-                    ip = decodeBitmapOutliersU32<256, UseDelta, MinusOne>(ip, n, out, carry, b);
-                }
+                    ip = decodeBitmapOutliersI8Full<UseDelta, MinusOne>(ip, out, carry, b);
                 return static_cast<size_t>(ip - in);
             }
 
-            if (type == hdr::kSparseOutlier)
-            {
-                ip = decodeSparseOutliersU32<BS, UseDelta, MinusOne>(ip, n, out, carry, b);
-                return static_cast<size_t>(ip - in);
-            }
+            // Remaining block type: hdr::kSparseOutlier
+            ip = decodeSparseOutliersU32<BS, UseDelta, MinusOne>(ip, n, out, carry, b);
+            return static_cast<size_t>(ip - in);
         }
         else // uint64_t
         {
@@ -480,30 +468,26 @@ template <typename Traits> struct CodecBackend
                 return static_cast<size_t>(ip - in);
             }
 
-            if (type == hdr::kSparseOutlier)
+            // Remaining block type: hdr::kSparseOutlier
+            unsigned pb = *ip++;
+            unsigned oc = *ip++;
+            const uint8_t* posPtr = ip;
+            ip += oc;
+
+            alignas(32) T residuals[BS];
+            ip = unpack(ip, oc, residuals, pb);
+
+            unpackInterleaved<T, BS>(ip, out, b);
+            ip += packedBytes(n, b);
+
+            applySparsePatch(out, posPtr, oc, residuals, b);
+            if constexpr (UseDelta)
             {
-                unsigned pb = *ip++;
-                unsigned oc = *ip++;
-                const uint8_t* posPtr = ip;
-                ip += oc;
-
-                alignas(32) T residuals[BS];
-                ip = unpack(ip, oc, residuals, pb);
-
-                unpackInterleaved<T, BS>(ip, out, b);
-                ip += packedBytes(n, b);
-
-                applySparsePatch(out, posPtr, oc, residuals, b);
-                if constexpr (UseDelta)
-                {
-                    if constexpr (MinusOne) { undelta(out, n, carry); carry = out[n - 1]; }
-                    else undelta0(out, n, carry);
-                }
-                return static_cast<size_t>(ip - in);
+                if constexpr (MinusOne) { undelta(out, n, carry); carry = out[n - 1]; }
+                else undelta0(out, n, carry);
             }
+            return static_cast<size_t>(ip - in);
         }
-
-        return 0;
     }
 
     // --- Single-block API entrypoints ---
@@ -659,7 +643,7 @@ template <typename Traits> struct CodecBackend
         return static_cast<size_t>(ip - in);
     }
 
-    static constexpr BackendVTable makeVTable(const char* name)
+    static consteval BackendVTable makeVTable(const char* name)
     {
         return BackendVTable{
             name,

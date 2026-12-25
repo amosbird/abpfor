@@ -44,20 +44,20 @@ static ABPFOR_INLINE void storeU16Fast(unsigned char* out, uint16_t v)
     detail::storeU16(out, v);
 }
 
-static constexpr unsigned gcd_u32(unsigned a, unsigned b)
+static consteval unsigned gcd_u32(unsigned a, unsigned b)
 {
     return b == 0u ? a : gcd_u32(b, a % b);
 }
-static constexpr unsigned word_count_for(unsigned b, unsigned n)
+static consteval unsigned word_count_for(unsigned b, unsigned n)
 {
     return (n * b + 63u) / 64u;
 }
-static constexpr unsigned max_words_for_block()
+static consteval unsigned max_words_for_block()
 {
     return 32u;
 }
 
-static constexpr unsigned choose_block_size(unsigned b, unsigned n)
+static consteval unsigned choose_block_size(unsigned b, unsigned n)
 {
     if (n == 0u) return 0u;
     const unsigned g = gcd_u32(64u, b);

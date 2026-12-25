@@ -829,7 +829,7 @@ __attribute__((noinline)) static const unsigned char* unpack_b5_loop(const unsig
 // at 38-42ns per 128 elements they are no faster than generic extraction, so
 // splitting the pass would cost more than it saves. Having a dedicated kernel
 // and being fast are different things.
-template <unsigned B> constexpr bool plainUnpackIsByteAligned()
+template <unsigned B> consteval bool plainUnpackIsByteAligned()
 {
     if constexpr (B == 8 || B == 16 || B == 32) return true;
     else if constexpr (B == 1 || B == 4) return true;

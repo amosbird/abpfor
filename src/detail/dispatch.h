@@ -120,6 +120,17 @@ const BackendVTable& avx2VTable() noexcept;
 const BackendVTable& neonVTable() noexcept;
 #endif
 
+// Runtime CPU capability snapshot (exposed for deterministic dispatch unit tests).
+struct CpuCaps
+{
+    bool sse42 = false;
+    bool avx2 = false;
+    bool neon = false;
+};
+
+// Pure backend-selection policy given detected or simulated CPU capabilities.
+const BackendVTable& selectBackendForCaps(const CpuCaps& caps) noexcept;
+
 // Runtime CPU capability queries (cached after first probe).
 bool cpuSupportsSse42() noexcept;
 bool cpuSupportsAvx2() noexcept;
