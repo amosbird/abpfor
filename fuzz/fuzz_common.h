@@ -405,6 +405,57 @@ inline void fillBlockPattern(T* dst, unsigned n, unsigned dist, unsigned b, unsi
     }
 }
 
+// Apply up to 16 surgical single-element mutations driven directly by remaining raw fuzzer bytes.
+// Allows coverage-guided libFuzzer to fine-tune individual elements/lanes/outlier positions
+// without scrambling the base PRNG distribution.
+template <typename T>
+inline void applySurgicalFuzzOverlays(T* dst, unsigned n, ByteCursor& cur) noexcept
+{
+    if (n == 0u || cur.remaining() < 3u) return;
+    constexpr unsigned W = sizeof(T) * 8u;
+    unsigned edits = 0u;
+    while (cur.remaining() >= 3u && edits < 16u)
+    {
+        const unsigned op = cur.nextU8();
+        const unsigned idx = (static_cast<unsigned>(cur.nextU8()) + ((op & 0xC0u) << 2)) % n;
+        const unsigned arg = cur.nextU8();
+        switch (op & 7u)
+        {
+            case 0u: // Flip a single bit at any bit position 0..W-1
+                dst[idx] ^= static_cast<T>(T(1) << (arg % W));
+                break;
+            case 1u: // Set to 0
+                dst[idx] = T(0);
+                break;
+            case 2u: // Set to ~0 or ~0 - 1
+                dst[idx] = (arg & 1u) ? ~T(0) : static_cast<T>(~T(0) - T(1));
+                break;
+            case 3u: // Set to exact width boundary mask
+                dst[idx] = abpfor::mask<T>(arg % (W + 1u));
+                break;
+            case 4u: // Copy neighbor (localized constant run)
+                dst[idx] = dst[(idx + n - 1u) % n];
+                break;
+            case 5u: // Single walking-1 bit
+                dst[idx] = static_cast<T>(T(1) << (arg % W));
+                break;
+            case 6u: // XOR with direct fuzzer word
+                if constexpr (sizeof(T) == 4) dst[idx] ^= cur.nextU32();
+                else dst[idx] ^= cur.nextU64();
+                break;
+            default: // Replace with direct fuzzer word masked to width arg % (W + 1)
+            {
+                T v = T(0);
+                if constexpr (sizeof(T) == 4) v = cur.nextU32();
+                else v = cur.nextU64();
+                dst[idx] = v & abpfor::mask<T>(arg % (W + 1u));
+                break;
+            }
+        }
+        ++edits;
+    }
+}
+
 // Convert generated delta array into monotonic / wrapping input values according to `mode`:
 //   mode 0 = plain (unchanged)
 //   mode 1 = delta0 (out[i] = acc + d[i], acc = out[i])
@@ -624,11 +675,14 @@ inline size_t callPublicDecode(unsigned apiKind, unsigned mode, const uint8_t* i
     }
 }
 
-// Thread-local scratch workspace (avoids per-iteration heap churn while still allowing
-// exact-sized malloc allocations under ASan/MSan for redzone & uninit detection).
+// Thread-local scratch workspace (avoids per-iteration mmap/munmap churn while placing
+// ALL THREE buffers — input, compressed stream, and decoded output — against double-ended
+// hardware PROT_NONE guard pages, plus exact-sized malloc for ASan/MSan).
 struct Scratch
 {
     GuardPool guard{kMaxEncodedBytes + 4096u};
+    GuardPool inGuard{kMaxStreamN * sizeof(uint64_t) + 4096u};
+    GuardPool outGuard{kMaxStreamN * sizeof(uint64_t) + 4096u};
     uint8_t encRef[kMaxEncodedBytes + 64u];
     uint8_t encAlt[kMaxEncodedBytes + 64u];
     uint64_t outBuf[kMaxStreamN + 16u];
@@ -639,10 +693,11 @@ struct Scratch
 // with:
 //   1. maxCompressedSize upper bound
 //   2. bit-for-bit wire equivalence across all ISA backends (scalar == sse42 == avx2 / neon)
-//   3. 0-byte trailing & leading PROT_NONE guard-page write AND read bounds
-//   4. exact-sized heap buffer (ASan byte-granular redzone + MSan uninit-output detection)
-//   5. output canary bounds checking (out[-1] and out[n] untouched)
-//   6. full cross-ISA decode + public API roundtrip
+//   3. 0x00 vs 0xFF output prefill determinism
+//   4. independent bit-by-bit wire_ref verification (zero trailing garbage bits + spec compliance)
+//   5. TRIPLE-BUFFER 0-slack hardware PROT_NONE guard pages (trailing AND leading on in, enc, AND out!)
+//      Note: when n == 0, tailIn/tailGuarded/tailOut point directly into PROT_NONE, proving zero deref.
+//   6. exact-sized heap allocations on in, enc, and out (ASan byte redzones + MSan uninit-output check)
 template <typename T, unsigned BS>
 inline void verifyCodecCase(Scratch& sc, const BackendList& backends, unsigned apiKind, unsigned mode,
                             const T* input, unsigned n, T start, unsigned alignOff) noexcept
@@ -651,21 +706,27 @@ inline void verifyCodecCase(Scratch& sc, const BackendList& backends, unsigned a
     const size_t maxCap = (BS == 128) ? abpfor::b128::maxCompressedSize<T>(n)
                                       : abpfor::b256::maxCompressedSize<T>(n);
     const unsigned off = alignOff & kMaxAlignOff;
+    const size_t inBytes = static_cast<size_t>(n) * sizeof(T);
 
-    // Reference encode on backend 0 (scalar) using misaligned output offset
+    // Prepare trailing-guarded input copy (exact natural alignment for T)
+    T* tailIn = reinterpret_cast<T*>(sc.inGuard.endAligned(inBytes));
+    if (inBytes > 0u) std::memcpy(tailIn, input, inBytes);
+
+    // Reference encode on backend 0 (scalar) from trailing-guarded input into misaligned 0x00-prefilled buffer
     uint8_t* refOut = sc.encRef + off;
-    const size_t refSz = callVTableEncode<T, BS>(backends.items[0], apiKind, mode, input, n, refOut, start);
+    std::memset(refOut, 0x00, maxCap);
+    const size_t refSz = callVTableEncode<T, BS>(backends.items[0], apiKind, mode, tailIn, n, refOut, start);
     if (refSz > maxCap)
     {
         failOracle("encode size exceeded maxCompressedSize", backends.items[0]->name, nullptr,
                    W, BS, apiKind, mode, n, refSz, maxCap);
     }
 
-    // Encode with every other backend and assert bit-for-bit wire equivalence
+    // Encode with every other backend (from trailing-guarded input) and assert bit-for-bit wire equivalence
     for (unsigned bi = 1u; bi < backends.count; ++bi)
     {
         uint8_t* altOut = sc.encAlt + ((off + bi * 3u) & kMaxAlignOff);
-        const size_t altSz = callVTableEncode<T, BS>(backends.items[bi], apiKind, mode, input, n, altOut, start);
+        const size_t altSz = callVTableEncode<T, BS>(backends.items[bi], apiKind, mode, tailIn, n, altOut, start);
         if (altSz != refSz)
         {
             failOracle("cross-ISA wire size mismatch", backends.items[0]->name, backends.items[bi]->name,
@@ -678,11 +739,11 @@ inline void verifyCodecCase(Scratch& sc, const BackendList& backends, unsigned a
         }
     }
 
-    // Public API encode equivalence + 0x00 vs 0xFF determinism check
+    // Public API encode equivalence + 0x00 vs 0xFF determinism check (from trailing-guarded input)
     {
         uint8_t* pubOut = sc.encAlt + ((off + 7u) & kMaxAlignOff);
         std::memset(pubOut, 0xFF, maxCap);
-        const size_t pubSz = callPublicEncode<T, BS>(apiKind, mode, input, n, pubOut, start);
+        const size_t pubSz = callPublicEncode<T, BS>(apiKind, mode, tailIn, n, pubOut, start);
         if (pubSz != refSz || (refSz > 0u && std::memcmp(refOut, pubOut, refSz) != 0))
         {
             failOracle("public API encode wire mismatch vs scalar (or 0xFF non-determinism)",
@@ -690,53 +751,48 @@ inline void verifyCodecCase(Scratch& sc, const BackendList& backends, unsigned a
         }
     }
 
-    // Prepare canary-guarded output buffer (out[-1] and out[n] must never be modified)
+    // Canary-guarded scratch output buffer (for wire_ref + belt-and-suspenders check)
     constexpr T kCanary = static_cast<T>(0xA55AA55A5AA55AA5ull);
     T* rawOut = reinterpret_cast<T*>(sc.outBuf);
     rawOut[0] = kCanary;
-    T* out = rawOut + 1;
-    out[n] = kCanary;
+    T* canaryOut = rawOut + 1;
+    canaryOut[n] = kCanary;
 
-    // Independent bit-by-bit wire reference oracle (sampled 1/4 in high-speed soak or when n <= 256
-    // to keep throughput high while still catching any shared encode+decode bug across all ISA backends).
+    // Independent bit-by-bit wire reference oracle (always runs for n <= 256 and 1/4 sampled for larger streams)
     if (n <= 256u || (alignOff & 3u) == 0u)
     {
-        if (!abpfor::wire_ref::verifyWireMatchesInput<T, BS>(refOut, refSz, apiKind, mode, input, n, start, out))
+        if (!abpfor::wire_ref::verifyWireMatchesInput<T, BS>(refOut, refSz, apiKind, mode, input, n, start, canaryOut))
         {
             failOracle("independent wire_ref decode failed (spec violation or trailing garbage bits)",
                        backends.items[0]->name, "wire_ref", W, BS, apiKind, mode, n, refSz, 0u);
         }
     }
 
-    // 1. Hardware 0-slack trailing guard page (re-encode write + decode read) for EVERY backend
+    // 1. Hardware 0-slack TRAILING guard pages on ALL THREE buffers (tailIn -> tailGuarded -> tailOut)
     uint8_t* tailGuarded = sc.guard.endAligned(refSz);
+    T* tailOut = reinterpret_cast<T*>(sc.outGuard.endAligned(inBytes));
     for (unsigned bi = 0u; bi < backends.count; ++bi)
     {
         const size_t gEncSz =
-            callVTableEncode<T, BS>(backends.items[bi], apiKind, mode, input, n, tailGuarded, start);
+            callVTableEncode<T, BS>(backends.items[bi], apiKind, mode, tailIn, n, tailGuarded, start);
         if (gEncSz != refSz || (refSz > 0u && std::memcmp(tailGuarded, refOut, refSz) != 0))
         {
-            failOracle("zero-slack guarded re-encode mismatch", backends.items[bi]->name, backends.items[0]->name,
+            failOracle("zero-slack trailing-guard re-encode mismatch", backends.items[bi]->name, backends.items[0]->name,
                        W, BS, apiKind, mode, n, gEncSz, refSz);
         }
 
-        // Decode with every backend from the trailing-guarded 0-slack buffer
+        // Decode with every backend from tailGuarded into tailOut (0-byte read AND write slack!)
         for (unsigned di = 0u; di < backends.count; ++di)
         {
-            std::memset(out, 0xCC, n * sizeof(T));
+            if (inBytes > 0u) std::memset(tailOut, 0xCC, inBytes);
             const size_t decSz =
-                callVTableDecode<T, BS>(backends.items[di], apiKind, mode, tailGuarded, n, out, start);
+                callVTableDecode<T, BS>(backends.items[di], apiKind, mode, tailGuarded, n, tailOut, start);
             if (decSz != refSz)
             {
                 failOracle("zero-slack trailing-guard decode consumed != encoded",
                            backends.items[bi]->name, backends.items[di]->name, W, BS, apiKind, mode, n, decSz, refSz);
             }
-            if (rawOut[0] != kCanary || out[n] != kCanary)
-            {
-                failOracle("decode overwrote output canary",
-                           backends.items[bi]->name, backends.items[di]->name, W, BS, apiKind, mode, n);
-            }
-            if (n > 0u && std::memcmp(out, input, n * sizeof(T)) != 0)
+            if (inBytes > 0u && std::memcmp(tailOut, input, inBytes) != 0)
             {
                 failOracle("cross-ISA roundtrip value mismatch",
                            backends.items[bi]->name, backends.items[di]->name, W, BS, apiKind, mode, n);
@@ -744,50 +800,65 @@ inline void verifyCodecCase(Scratch& sc, const BackendList& backends, unsigned a
         }
     }
 
-    // 2. Hardware 0-slack LEADING guard page (proves zero negative-offset under-read)
+    // 2. Hardware 0-slack LEADING guard pages on ALL THREE buffers (headIn -> headGuarded -> headOut)
+    //    Proves zero negative-offset under-read or under-write on input, compressed, and output buffers!
+    T* headIn = reinterpret_cast<T*>(sc.inGuard.startAligned());
+    if (inBytes > 0u) std::memcpy(headIn, input, inBytes);
     uint8_t* headGuarded = sc.guard.startAligned();
-    if (refSz > 0u) std::memcpy(headGuarded, refOut, refSz);
+    T* headOut = reinterpret_cast<T*>(sc.outGuard.startAligned());
+    for (unsigned bi = 0u; bi < backends.count; ++bi)
+    {
+        const size_t hEncSz =
+            callVTableEncode<T, BS>(backends.items[bi], apiKind, mode, headIn, n, headGuarded, start);
+        if (hEncSz != refSz || (refSz > 0u && std::memcmp(headGuarded, refOut, refSz) != 0))
+        {
+            failOracle("leading-guard encode failure", backends.items[bi]->name, nullptr,
+                       W, BS, apiKind, mode, n, hEncSz, refSz);
+        }
+    }
     for (unsigned di = 0u; di < backends.count; ++di)
     {
-        std::memset(out, 0x5A, n * sizeof(T));
-        const size_t decSz = callVTableDecode<T, BS>(backends.items[di], apiKind, mode, headGuarded, n, out, start);
-        if (decSz != refSz || (n > 0u && std::memcmp(out, input, n * sizeof(T)) != 0) ||
-            rawOut[0] != kCanary || out[n] != kCanary)
+        if (inBytes > 0u) std::memset(headOut, 0x5A, inBytes);
+        const size_t decSz =
+            callVTableDecode<T, BS>(backends.items[di], apiKind, mode, headGuarded, n, headOut, start);
+        if (decSz != refSz || (inBytes > 0u && std::memcmp(headOut, input, inBytes) != 0))
         {
             failOracle("leading-guard decode failure", backends.items[di]->name, nullptr,
                        W, BS, apiKind, mode, n, decSz, refSz);
         }
     }
 
-    // 3. Exact-sized heap allocation via malloc (ASan exact byte redzone + MSan uninitialized-output check!)
+    // 3. Exact-sized heap allocations via malloc on ALL THREE buffers (ASan exact byte redzones + MSan uninit check!)
     {
-        const size_t allocEnc = refSz > 0u ? refSz : 1u;
-        const size_t allocOut = n > 0u ? (n * sizeof(T)) : sizeof(T);
-        auto* heapEnc = static_cast<uint8_t*>(std::malloc(allocEnc));
-        auto* heapOut = static_cast<T*>(std::malloc(allocOut));
-        if (heapEnc == nullptr || heapOut == nullptr) std::abort();
+        T* heapIn = (inBytes > 0u) ? static_cast<T*>(std::malloc(inBytes)) : tailIn;
+        uint8_t* heapEnc = (refSz > 0u) ? static_cast<uint8_t*>(std::malloc(refSz)) : tailGuarded;
+        T* heapOut = (inBytes > 0u) ? static_cast<T*>(std::malloc(inBytes)) : tailOut;
+        if (heapIn == nullptr || heapEnc == nullptr || heapOut == nullptr) std::abort();
+        if (inBytes > 0u) std::memcpy(heapIn, input, inBytes);
 
         // Deliberately leave heapEnc & heapOut UNINITIALIZED before calling encode/decode
         // so MSan immediately catches any read of uninitialized output/scratch memory!
-        const size_t hEncSz = callPublicEncode<T, BS>(apiKind, mode, input, n, heapEnc, start);
+        const size_t hEncSz = callPublicEncode<T, BS>(apiKind, mode, heapIn, n, heapEnc, start);
         if (hEncSz != refSz || (refSz > 0u && std::memcmp(heapEnc, refOut, refSz) != 0))
         {
             failOracle("exact-heap public encode mismatch", abpfor::activeBackendName(), nullptr,
                        W, BS, apiKind, mode, n, hEncSz, refSz);
         }
         const size_t hDecSz = callPublicDecode<T, BS>(apiKind, mode, heapEnc, n, heapOut, start);
-        if (hDecSz != refSz || (n > 0u && std::memcmp(heapOut, input, n * sizeof(T)) != 0))
+        if (hDecSz != refSz || (inBytes > 0u && std::memcmp(heapOut, input, inBytes) != 0))
         {
             failOracle("exact-heap public decode mismatch", abpfor::activeBackendName(), nullptr,
                        W, BS, apiKind, mode, n, hDecSz, refSz);
         }
-        std::free(heapEnc);
-        std::free(heapOut);
+        if (inBytes > 0u) std::free(heapIn);
+        if (refSz > 0u) std::free(heapEnc);
+        if (inBytes > 0u) std::free(heapOut);
     }
 }
 
 // Verify raw bitops (pack / unpack / unpack_delta for u32 & u64) across active, scalar, and AVX2 tables
-// with both leading & trailing 0-slack PROT_NONE guard pages and exact-heap MSan/ASan buffers.
+// with triple-buffer leading & trailing 0-slack PROT_NONE guard pages, 0x00 vs 0xFF determinism,
+// independent wire_ref::decodeSequentialBits (incl. zero trailing garbage bits), and exact-heap MSan/ASan buffers.
 template <typename T>
 inline void verifyRawBitopsCase(Scratch& sc, unsigned b, unsigned n, const T* values, T start) noexcept
 {
@@ -796,50 +867,59 @@ inline void verifyRawBitopsCase(Scratch& sc, unsigned b, unsigned n, const T* va
     if (n > kMaxStreamN) n = kMaxStreamN;
 
     const size_t exactSz = abpfor::packedBytes(n, b);
-    uint8_t* tailP = sc.guard.endAligned(exactSz);
-    uint8_t* headP = sc.guard.startAligned();
+    const size_t inBytes = static_cast<size_t>(n) * sizeof(T);
 
-    // 1. Active pack into trailing-guarded 0-slack buffer
-    uint8_t* endP = abpfor::pack(values, n, tailP, b);
+    // Phase 1: TRAILING guard pages on all three buffers (tailIn -> tailP -> tailOut)
+    T* tailIn = reinterpret_cast<T*>(sc.inGuard.endAligned(inBytes));
+    if (inBytes > 0u) std::memcpy(tailIn, values, inBytes);
+
+    uint8_t* tailP = sc.guard.endAligned(exactSz);
+    T* tailOut = reinterpret_cast<T*>(sc.outGuard.endAligned(inBytes));
+
+    if (exactSz > 0u) std::memset(tailP, 0x00, exactSz);
+    uint8_t* endP = abpfor::pack(tailIn, n, tailP, b);
     if (static_cast<size_t>(endP - tailP) != exactSz)
     {
         failOracle("raw pack active size mismatch", abpfor::activeBackendName(), nullptr,
                    W, 0u, 3u, b, n, static_cast<size_t>(endP - tailP), exactSz);
     }
-    if (exactSz > 0u) std::memcpy(headP, tailP, exactSz);
+    if (exactSz > 0u) std::memcpy(sc.encRef, tailP, exactSz);
 
-    // 2. Active unpack from trailing-guarded & leading-guarded 0-slack buffers
-    constexpr T kCanary = static_cast<T>(0x5AA55AA5A55AA55Aull);
-    T* rawOut = reinterpret_cast<T*>(sc.outBuf);
-    rawOut[0] = kCanary;
-    T* out = rawOut + 1;
-    out[n] = kCanary;
-
-    for (int side = 0; side < 2; ++side)
+    // Independent wire_ref check (verifies bit layout AND zero unused trailing high bits!)
     {
-        const uint8_t* src = (side == 0) ? tailP : headP;
-        std::memset(out, 0xCC, n * sizeof(T));
-        const uint8_t* r = abpfor::unpack(src, n, out, b);
-        if (static_cast<size_t>(r - src) != exactSz || rawOut[0] != kCanary || out[n] != kCanary ||
-            (n > 0u && std::memcmp(out, values, n * sizeof(T)) != 0))
+        size_t refConsumed = 0;
+        if (inBytes > 0u) std::memset(tailOut, 0xAA, inBytes);
+        if (!abpfor::wire_ref::decodeSequentialBits<T>(tailP, exactSz, n, b, tailOut, refConsumed) ||
+            refConsumed != exactSz || (inBytes > 0u && std::memcmp(tailOut, values, inBytes) != 0))
         {
-            failOracle("raw unpack active zero-slack failure", abpfor::activeBackendName(), nullptr,
-                       W, 0u, 3u, b, n, static_cast<size_t>(r - src), exactSz);
+            failOracle("raw pack independent wire_ref / zero-trailing-bits failure", abpfor::activeBackendName(),
+                       "wire_ref", W, 0u, 3u, b, n, refConsumed, exactSz);
+        }
+    }
+
+    // Active trailing-guard unpack & unpack_delta
+    {
+        if (inBytes > 0u) std::memset(tailOut, 0xCC, inBytes);
+        const uint8_t* r = abpfor::unpack(tailP, n, tailOut, b);
+        if (static_cast<size_t>(r - tailP) != exactSz ||
+            (inBytes > 0u && std::memcmp(tailOut, values, inBytes) != 0))
+        {
+            failOracle("raw unpack active trailing zero-slack failure", abpfor::activeBackendName(), nullptr,
+                       W, 0u, 3u, b, n, static_cast<size_t>(r - tailP), exactSz);
         }
 
-        // Active unpack_delta
-        std::memset(out, 0x55, n * sizeof(T));
-        const uint8_t* rd = abpfor::unpack_delta(src, n, out, b, start);
-        if (static_cast<size_t>(rd - src) != exactSz || rawOut[0] != kCanary || out[n] != kCanary)
+        if (inBytes > 0u) std::memset(tailOut, 0x55, inBytes);
+        const uint8_t* rd = abpfor::unpack_delta(tailP, n, tailOut, b, start);
+        if (static_cast<size_t>(rd - tailP) != exactSz)
         {
-            failOracle("raw unpack_delta active zero-slack consumed/canary failure", abpfor::activeBackendName(), nullptr,
-                       W, 0u, 4u, b, n, static_cast<size_t>(rd - src), exactSz);
+            failOracle("raw unpack_delta active trailing zero-slack consumed failure", abpfor::activeBackendName(), nullptr,
+                       W, 0u, 4u, b, n, static_cast<size_t>(rd - tailP), exactSz);
         }
         T acc = start;
         for (unsigned i = 0; i < n; ++i)
         {
             acc = static_cast<T>(acc + values[i] + T(1));
-            if (out[i] != acc)
+            if (tailOut[i] != acc)
             {
                 failOracle("raw unpack_delta active value mismatch", abpfor::activeBackendName(), nullptr,
                            W, 0u, 4u, b, n, i, acc);
@@ -847,28 +927,29 @@ inline void verifyRawBitopsCase(Scratch& sc, unsigned b, unsigned n, const T* va
         }
     }
 
-    // 3. Direct baseline scalar table vs active/AVX2 wire & value equivalence (with 0-slack guard!)
+    // Direct baseline scalar table vs active/AVX2 wire & value equivalence (with triple trailing 0-slack guard!)
     if (b > 0u)
     {
         if constexpr (sizeof(T) == 4)
         {
-            uint8_t* sEnd = abpfor::detail::bitops::pack32_table_scalar[b](values, n, sc.encAlt);
+            if (exactSz > 0u) std::memset(sc.encAlt, 0xFF, exactSz);
+            uint8_t* sEnd = abpfor::detail::bitops::pack32_table_scalar[b](tailIn, n, sc.encAlt);
             if (static_cast<size_t>(sEnd - sc.encAlt) != exactSz ||
-                (exactSz > 0u && std::memcmp(sc.encAlt, tailP, exactSz) != 0))
+                (exactSz > 0u && std::memcmp(sc.encAlt, sc.encRef, exactSz) != 0))
             {
                 failOracle("raw pack32 scalar vs active wire mismatch", "scalar", abpfor::activeBackendName(),
                            W, 0u, 3u, b, n);
             }
 
-            std::memset(out, 0xEE, n * sizeof(T));
-            const uint8_t* su = abpfor::detail::bitops::unpack32_table_scalar[b](tailP, n, out);
-            if (static_cast<size_t>(su - tailP) != exactSz || (n > 0u && std::memcmp(out, values, n * sizeof(T)) != 0))
+            if (inBytes > 0u) std::memset(tailOut, 0xEE, inBytes);
+            const uint8_t* su = abpfor::detail::bitops::unpack32_table_scalar[b](tailP, n, tailOut);
+            if (static_cast<size_t>(su - tailP) != exactSz || (inBytes > 0u && std::memcmp(tailOut, values, inBytes) != 0))
             {
                 failOracle("raw unpack32 scalar zero-slack failure", "scalar", nullptr, W, 0u, 3u, b, n);
             }
 
-            std::memset(out, 0xEE, n * sizeof(T));
-            const uint8_t* sdu = abpfor::detail::bitops::unpack32_delta_table_scalar[b](tailP, n, out, start);
+            if (inBytes > 0u) std::memset(tailOut, 0xEE, inBytes);
+            const uint8_t* sdu = abpfor::detail::bitops::unpack32_delta_table_scalar[b](tailP, n, tailOut, start);
             if (static_cast<size_t>(sdu - tailP) != exactSz)
             {
                 failOracle("raw unpack32_delta scalar consumed failure", "scalar", nullptr, W, 0u, 4u, b, n);
@@ -877,14 +958,14 @@ inline void verifyRawBitopsCase(Scratch& sc, unsigned b, unsigned n, const T* va
             for (unsigned i = 0; i < n; ++i)
             {
                 acc = static_cast<T>(acc + values[i] + T(1));
-                if (out[i] != acc)
+                if (tailOut[i] != acc)
                     failOracle("raw unpack32_delta scalar value mismatch", "scalar", nullptr, W, 0u, 4u, b, n, i, acc);
             }
         }
         else
         {
-            std::memset(out, 0xEE, n * sizeof(T));
-            const uint8_t* sdu = abpfor::detail::bitops::unpack_delta64_table_scalar[b](tailP, n, out, start);
+            if (inBytes > 0u) std::memset(tailOut, 0xEE, inBytes);
+            const uint8_t* sdu = abpfor::detail::bitops::unpack_delta64_table_scalar[b](tailP, n, tailOut, start);
             if (static_cast<size_t>(sdu - tailP) != exactSz)
             {
                 failOracle("raw unpack_delta64 scalar consumed failure", "scalar", nullptr, W, 0u, 4u, b, n);
@@ -893,28 +974,71 @@ inline void verifyRawBitopsCase(Scratch& sc, unsigned b, unsigned n, const T* va
             for (unsigned i = 0; i < n; ++i)
             {
                 acc = static_cast<T>(acc + values[i] + T(1));
-                if (out[i] != acc)
+                if (tailOut[i] != acc)
                     failOracle("raw unpack_delta64 scalar value mismatch", "scalar", nullptr, W, 0u, 4u, b, n, i, acc);
             }
         }
     }
 
-    // 4. Exact-sized malloc (uninitialized output for MSan + exact byte redzone for ASan)
+    // Phase 2: LEADING guard pages on all three buffers (headIn -> headP -> headOut) + 0xFF determinism
     {
-        const size_t allocEnc = exactSz > 0u ? exactSz : 1u;
-        const size_t allocOut = n > 0u ? (n * sizeof(T)) : sizeof(T);
-        auto* hEnc = static_cast<uint8_t*>(std::malloc(allocEnc));
-        auto* hOut = static_cast<T*>(std::malloc(allocOut));
-        if (hEnc == nullptr || hOut == nullptr) std::abort();
+        T* headIn = reinterpret_cast<T*>(sc.inGuard.startAligned());
+        if (inBytes > 0u) std::memcpy(headIn, values, inBytes);
+        uint8_t* headP = sc.guard.startAligned();
+        T* headOut = reinterpret_cast<T*>(sc.outGuard.startAligned());
 
-        uint8_t* he = abpfor::pack(values, n, hEnc, b);
+        if (exactSz > 0u) std::memset(headP, 0xFF, exactSz);
+        uint8_t* headEndP = abpfor::pack(headIn, n, headP, b);
+        if (static_cast<size_t>(headEndP - headP) != exactSz ||
+            (exactSz > 0u && std::memcmp(headP, sc.encRef, exactSz) != 0))
+        {
+            failOracle("raw pack leading-guard or 0x00/0xFF determinism failure", abpfor::activeBackendName(), nullptr,
+                       W, 0u, 3u, b, n, static_cast<size_t>(headEndP - headP), exactSz);
+        }
+
+        if (inBytes > 0u) std::memset(headOut, 0xCC, inBytes);
+        const uint8_t* r = abpfor::unpack(headP, n, headOut, b);
+        if (static_cast<size_t>(r - headP) != exactSz ||
+            (inBytes > 0u && std::memcmp(headOut, values, inBytes) != 0))
+        {
+            failOracle("raw unpack active leading zero-slack failure", abpfor::activeBackendName(), nullptr,
+                       W, 0u, 3u, b, n, static_cast<size_t>(r - headP), exactSz);
+        }
+
+        if (inBytes > 0u) std::memset(headOut, 0x55, inBytes);
+        const uint8_t* rd = abpfor::unpack_delta(headP, n, headOut, b, start);
+        if (static_cast<size_t>(rd - headP) != exactSz)
+        {
+            failOracle("raw unpack_delta active leading zero-slack consumed failure", abpfor::activeBackendName(), nullptr,
+                       W, 0u, 4u, b, n, static_cast<size_t>(rd - headP), exactSz);
+        }
+        T acc = start;
+        for (unsigned i = 0; i < n; ++i)
+        {
+            acc = static_cast<T>(acc + values[i] + T(1));
+            if (headOut[i] != acc)
+                failOracle("raw unpack_delta leading value mismatch", abpfor::activeBackendName(), nullptr,
+                           W, 0u, 4u, b, n, i, acc);
+        }
+    }
+
+    // 4. Exact-sized malloc on ALL THREE buffers (uninitialized output for MSan + exact byte redzones for ASan)
+    {
+        T* hIn = (inBytes > 0u) ? static_cast<T*>(std::malloc(inBytes)) : tailIn;
+        uint8_t* hEnc = (exactSz > 0u) ? static_cast<uint8_t*>(std::malloc(exactSz)) : tailP;
+        T* hOut = (inBytes > 0u) ? static_cast<T*>(std::malloc(inBytes)) : tailOut;
+        if (hIn == nullptr || hEnc == nullptr || hOut == nullptr) std::abort();
+        if (inBytes > 0u) std::memcpy(hIn, values, inBytes);
+
+        uint8_t* he = abpfor::pack(hIn, n, hEnc, b);
         if (static_cast<size_t>(he - hEnc) != exactSz)
             failOracle("exact-heap raw pack size mismatch", abpfor::activeBackendName(), nullptr, W, 0u, 3u, b, n);
         const uint8_t* hu = abpfor::unpack(hEnc, n, hOut, b);
-        if (static_cast<size_t>(hu - hEnc) != exactSz || (n > 0u && std::memcmp(hOut, values, n * sizeof(T)) != 0))
+        if (static_cast<size_t>(hu - hEnc) != exactSz || (inBytes > 0u && std::memcmp(hOut, values, inBytes) != 0))
             failOracle("exact-heap raw unpack mismatch", abpfor::activeBackendName(), nullptr, W, 0u, 3u, b, n);
-        std::free(hEnc);
-        std::free(hOut);
+        if (inBytes > 0u) std::free(hIn);
+        if (exactSz > 0u) std::free(hEnc);
+        if (inBytes > 0u) std::free(hOut);
     }
 }
 
@@ -987,6 +1111,7 @@ inline void runOneStructuredCase(Scratch& sc, const BackendList& backends, const
         if (kind == 3u)
         {
             fillBlockPattern<uint32_t>(in, n, dist, b, 0u, outlierPct, clusterMode, cur);
+            applySurgicalFuzzOverlays<uint32_t>(in, n, cur);
             const uint32_t m = abpfor::mask<uint32_t>(b);
             for (unsigned i = 0; i < n; ++i) in[i] &= m;
             verifyRawBitopsCase<uint32_t>(sc, b, n, in, start32);
@@ -1011,6 +1136,7 @@ inline void runOneStructuredCase(Scratch& sc, const BackendList& backends, const
         {
             fillBlockPattern<uint32_t>(in, n, dist, b, pb, outlierPct, clusterMode, cur);
         }
+        applySurgicalFuzzOverlays<uint32_t>(in, n, cur);
         applyDeltaMode<uint32_t>(in, n, mode, start32);
 
         if (isB256)
@@ -1025,6 +1151,7 @@ inline void runOneStructuredCase(Scratch& sc, const BackendList& backends, const
         if (kind == 3u)
         {
             fillBlockPattern<uint64_t>(in, n, dist, b, 0u, outlierPct, clusterMode, cur);
+            applySurgicalFuzzOverlays<uint64_t>(in, n, cur);
             const uint64_t m = abpfor::mask<uint64_t>(b);
             for (unsigned i = 0; i < n; ++i) in[i] &= m;
             verifyRawBitopsCase<uint64_t>(sc, b, n, in, start64);
@@ -1048,6 +1175,7 @@ inline void runOneStructuredCase(Scratch& sc, const BackendList& backends, const
         {
             fillBlockPattern<uint64_t>(in, n, dist, b, pb, outlierPct, clusterMode, cur);
         }
+        applySurgicalFuzzOverlays<uint64_t>(in, n, cur);
         applyDeltaMode<uint64_t>(in, n, mode, start64);
 
         if (isB256)

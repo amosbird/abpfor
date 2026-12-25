@@ -120,12 +120,12 @@ ctest --test-dir "${WORK_DIR}/b_o3"   --output-on-failure
 
 echo "=== [3/4] Launching 4 parallel engines for ${DURATION}s ==="
 "${WORK_DIR}/fuzz_asan" "${WORK_DIR}/corpus_asan" \
-  -fork="${ASAN_WORKERS}" -ignore_crashes=1 -ignore_timeouts=1 -max_len=256 -max_total_time="${DURATION}" \
+  -fork="${ASAN_WORKERS}" -ignore_crashes=1 -ignore_timeouts=1 -max_len=1024 -max_total_time="${DURATION}" \
   -artifact_prefix="${WORK_DIR}/crashes/asan_" > "${WORK_DIR}/logs/fuzz_asan.log" 2>&1 &
 PID_ASAN=$!
 
 "${WORK_DIR}/fuzz_msan" "${WORK_DIR}/corpus_msan" \
-  -fork="${MSAN_WORKERS}" -ignore_crashes=1 -ignore_timeouts=1 -max_len=256 -max_total_time="${DURATION}" \
+  -fork="${MSAN_WORKERS}" -ignore_crashes=1 -ignore_timeouts=1 -max_len=1024 -max_total_time="${DURATION}" \
   -artifact_prefix="${WORK_DIR}/crashes/msan_" > "${WORK_DIR}/logs/fuzz_msan.log" 2>&1 &
 PID_MSAN=$!
 

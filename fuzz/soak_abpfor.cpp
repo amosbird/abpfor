@@ -38,7 +38,7 @@ struct ThreadState
 
 // Per-thread last input buffer so a SIGSEGV/SIGBUS/SIGABRT handler can dump
 // an exact replayable crash artifact before terminating.
-thread_local uint8_t tl_lastInput[64];
+thread_local uint8_t tl_lastInput[160];
 thread_local size_t tl_lastInputLen = 0;
 thread_local uint64_t tl_seed = 0;
 thread_local uint64_t tl_iter = 0;
@@ -90,8 +90,8 @@ void* soakWorker(void* arg)
     uint64_t localCases = 0;
     while (!st->stopFlag->load(std::memory_order_relaxed))
     {
-        // Generate a 32..64 byte structured seed blob identical in format to libFuzzer inputs
-        const size_t len = 32u + static_cast<size_t>(rng.nextU64() & 31u);
+        // Generate a 32..160 byte structured seed blob (supports surgical element overlays)
+        const size_t len = 32u + static_cast<size_t>(rng.nextU64() & 127u);
         for (size_t off = 0; off < len; off += 8u)
         {
             const uint64_t w = rng.nextU64();
